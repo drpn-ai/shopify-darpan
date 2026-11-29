@@ -93,7 +93,8 @@ class ShopifyPrivacySupport {
     }
 
     /**
-     * OC232 (DAR-BE-420, Shopify): a deleted connection's kept data, in its owner and in every tenant ever granted it. shop/redact
+     * OC232 (DAR-BE-420, Shopify): a purged connection's kept data, in its owner and in every tenant ever granted it. Since
+     * OC-420 a delete only bins; retention's CONNECTION_BIN purge calls this when the window ends (phase 2). shop/redact
      * finds a store only through its connections, so once the connection is gone it could not erase them. Stops at the first
      * refusal (left on ec.message).
      */
@@ -107,7 +108,7 @@ class ShopifyPrivacySupport {
     }
 
     /**
-     * OC245 (Aditi 2026-11-29): before a connection is deleted, record every tenant that read the store through it (tenantsOf:
+     * OC245 (Aditi 2026-11-29): before a connection is purged (retention's CONNECTION_BIN, DAR-BE-420), record every tenant that read the store through it (tenantsOf:
      * the owner and every tenant ever granted it), so a later redact still finds the finding records that name it. A connection
      * whose URL names no store could never be found by a redact, and leaves nothing. Returns how many rows were written.
      */

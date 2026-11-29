@@ -150,6 +150,27 @@ class ShopifyWebhookSmokeTests {
         assertEquals("shpat_pasted", config("HOOK_PASTED_CFG").accessToken, "a pasted-token connection is not the app's to clear")
     }
 
+    /** DAR-BE-420 P1: app/uninstalled clears a binned store's tokens but never takes it out of the bin; only a re-install does. */
+    @Test
+    void uninstallingABinnedStoreKeepsItInTheBin() {
+        java.sql.Timestamp binnedAt = java.sql.Timestamp.valueOf("2026-11-20 10:00:00")
+        boolean was = ec.artifactExecution.disableAuthz()
+        try { upsert("darpan.shopify.ShopifyAuthConfig", [shopifyAuthConfigId: "HOOK_APP_CFG", isArchived: "Y", archivedDate: binnedAt]) }
+        finally { if (!was) ec.artifactExecution.enableAuthz() }
+        try {
+            String body = JsonOutput.toJson([id: 1, domain: SHOP, myshopify_domain: SHOP])
+            assertEquals(200, post("app/uninstalled", body, ShopifyWebhookSupport.signature(SECRET, body)).status)
+            def app = config("HOOK_APP_CFG")
+            assertNull(app.accessToken)
+            assertEquals("Y", app.isArchived, "still binned")
+            assertEquals(binnedAt, app.archivedDate, "its window is not moved")
+        } finally {
+            boolean again = ec.artifactExecution.disableAuthz()
+            try { upsert("darpan.shopify.ShopifyAuthConfig", [shopifyAuthConfigId: "HOOK_APP_CFG", isArchived: null, archivedDate: null]) }
+            finally { if (!again) ec.artifactExecution.enableAuthz() }
+        }
+    }
+
     @Test
     void customerRedactWithANonAsciiBodyIsVerifiedAndDeletesThatOrder() {
         String body = JsonOutput.toJson([shop_domain: SHOP, customer: [id: 9, email: "zoë@example.com"], orders_to_redact: [2001]])

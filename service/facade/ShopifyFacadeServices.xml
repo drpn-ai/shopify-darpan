@@ -34,6 +34,8 @@
     <service verb="list" noun="ShopifyAuthConfigs" authz-action="view" allow-remote="true" authenticate="true">
         <description>List Shopify auth configs for the active tenant with secret redaction indicators.</description>
         <in-parameters>
+            <parameter name="includeArchived" type="Boolean" default="false"><description>DAR-BE-420: also list the binned
+                stores (Show archived).</description></parameter>
             <parameter name="query"/>
             <parameter name="pageIndex" type="Integer" default-value="0"/>
             <parameter name="pageSize" type="Integer" default-value="20"/>
@@ -61,10 +63,12 @@
                 <parameter name="canReadOrders" type="Boolean"/>
                 <parameter name="hasAccessToken" type="Boolean"/>
                 <parameter name="isShared" type="Boolean"/>
+                <parameter name="isArchived"/>
+                <parameter name="archivedDate" type="Timestamp"/>
             </parameter>
         </out-parameters>
         <actions>
-            <script>context.putAll(shopify.facade.settings.ShopifyAuthConfigSupport.listAuthConfigs(ec, query, pageIndex, pageSize))</script>
+            <script>context.putAll(shopify.facade.settings.ShopifyAuthConfigSupport.listAuthConfigs(ec, query, pageIndex, pageSize, includeArchived == true))</script>
         </actions>
     </service>
 
@@ -135,7 +139,9 @@
     </service>
 
     <service verb="delete" noun="ShopifyAuthConfig" allow-remote="true" authenticate="true">
-        <description>Delete one tenant-owned Shopify auth config.</description>
+        <description>Delete one tenant-owned Shopify auth config: since DAR-BE-420 it moves to the bin with its kept data
+            (restore#ShopifyAuthConfig or a re-install of the same app brings it back; retention's CONNECTION_BIN window purges
+            it). Owner only; never while shared; never while it feeds an audit. The automations that read it are paused.</description>
         <in-parameters>
             <parameter name="shopifyAuthConfigId" required="true"/>
         </in-parameters>
@@ -145,9 +151,28 @@
             <parameter name="errors" type="List"><parameter name="error"/></parameter>
             <parameter name="deleted" type="Boolean"/>
             <parameter name="deletedShopifyAuthConfigId"/>
+            <parameter name="binned" type="Boolean"/>
+            <parameter name="pausedAutomationIds" type="List"/>
         </out-parameters>
         <actions>
             <script>context.putAll(shopify.facade.settings.ShopifyAuthConfigSupport.deleteAuthConfig(ec, shopifyAuthConfigId))</script>
+        </actions>
+    </service>
+
+    <service verb="restore" noun="ShopifyAuthConfig" allow-remote="true" authenticate="true">
+        <description>DAR-BE-420: bring a binned Shopify store back from the bin, with its kept data and endpoint settings.
+            Owner only. The automations its delete paused stay paused, so a restore never fires a run.</description>
+        <in-parameters>
+            <parameter name="shopifyAuthConfigId" required="true"/>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="ok" type="Boolean"/>
+            <parameter name="messages" type="List"><parameter name="message"/></parameter>
+            <parameter name="errors" type="List"><parameter name="error"/></parameter>
+            <parameter name="restored" type="Boolean"/>
+        </out-parameters>
+        <actions>
+            <script>context.putAll(shopify.facade.settings.ShopifyAuthConfigSupport.restoreAuthConfig(ec, shopifyAuthConfigId))</script>
         </actions>
     </service>
 

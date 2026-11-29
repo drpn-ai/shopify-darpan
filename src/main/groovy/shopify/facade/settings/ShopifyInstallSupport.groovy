@@ -1,5 +1,6 @@
 package shopify.facade.settings
 
+import darpan.facade.common.ConnectionBin
 import darpan.facade.common.SharedConfigAccessSupport
 import darpan.facade.common.TenantScopedFinder
 import darpan.reconciliation.automation.SourceEndpointAccessSupport
@@ -277,6 +278,9 @@ class ShopifyInstallSupport {
         ]
         if (existing != null) {
             tokenFields.each { key, value -> existing.set(key, value) }
+            // DAR-BE-420 P1: re-installing a binned store restores it (its kept data intact), never a second connection. Its
+            // automations stay paused, as after any restore. app/uninstalled never un-bins; only an install does.
+            if (ConnectionBin.isBinned(existing)) existing.setAll([isArchived: "N", archivedDate: null])
             existing.update()
             return normalize(existing.shopifyAuthConfigId)
         }

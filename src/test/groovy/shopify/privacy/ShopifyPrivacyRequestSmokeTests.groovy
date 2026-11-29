@@ -233,12 +233,15 @@ class ShopifyPrivacyRequestSmokeTests {
         finding(A, "F8", [["SHOPIFY", "8001", null]], gone)
         finding(D, "F9", [["SHOPIFY", "9001", null], ["OMS", "HC9001", "9001"]], gone)
         finding(D, "F10", [["SHOPIFY", "9002", null]], gone)
-        // What deleteAuthConfig does before it deletes the row (its own test: ShopifyAuthConfigFacadeSmokeTests).
+        // What the CONNECTION_BIN purge does before it deletes the row (DAR-BE-420; a delete only bins since OC-420).
         ShopifyPrivacySupport.recordDeletedConnection(ec, ec.entity.find("darpan.shopify.ShopifyAuthConfig")
                 .condition("shopifyAuthConfigId", gone).useCache(false).one())
         ec.entity.find("darpan.shopify.ShopifyAuthConfig").condition("shopifyAuthConfigId", gone).deleteAll()
         ec.entity.find("darpan.auth.ConfigTenantAccess").condition("configId", gone).deleteAll()
         assertEquals([A, D] as Set, tombstones()*.tenantUserGroupId as Set, "the owner and the revoked peer")
+        assertEquals(["shopifyAuthConfigId", "tenantUserGroupId", "shopDomain", "shopifyAppId", "deletedDate"] as Set,
+                ec.entity.getEntityDefinition(TOMBSTONE).getAllFieldNames().findAll { !(it in ["lastUpdatedStamp"]) } as Set,
+                "minimal fields: no token, no secret")
 
         Map report = (Map) call("report#CustomerData", [shopDomain: SHOP, orderIds: ["9001"]]).report
         assertEquals(["9001"], ((List<Map>) ((Map) report.tenants)[D])*.recordId, "the data request reaches the peer")

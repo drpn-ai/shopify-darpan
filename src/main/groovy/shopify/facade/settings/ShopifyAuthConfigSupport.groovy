@@ -1,6 +1,7 @@
 package shopify.facade.settings
 
 import darpan.common.ValueSupport
+import darpan.facade.common.ConnectionBin
 import darpan.facade.common.FacadeSupport
 import darpan.facade.common.PaginationSupport
 import darpan.facade.common.SecretCarryOver
@@ -208,7 +209,7 @@ class ShopifyAuthConfigSupport {
         ]
     }
 
-    static Map<String, Object> listAuthConfigs(def ec, Object query, Object pageIndex, Object pageSize) {
+    static Map<String, Object> listAuthConfigs(def ec, Object query, Object pageIndex, Object pageSize, boolean includeArchived = false) {
         int page = Math.max(0, ValueSupport.normalizeInt(pageIndex, 0))
         int size = Math.max(1, Math.min(200, ValueSupport.normalizeInt(pageSize, 20)))
         String activeTenantUserGroupId = TenantAccessSupport.currentActiveTenantUserGroupId(ec)
@@ -218,10 +219,12 @@ class ShopifyAuthConfigSupport {
         // so both are applied here in Groovy — the same shape listOmsRestSourceConfigs.groovy uses.
         List<Map<String, Object>> rows = []
         if (activeTenantUserGroupId) {
+            // DAR-BE-420: binned stores only under Show archived.
             List configs = SharedConfigAccessSupport.listAccessibleConfigRows(ec,
-                    SharedConfigAccessSupport.CONFIG_TYPE_SHOPIFY_AUTH)
+                    SharedConfigAccessSupport.CONFIG_TYPE_SHOPIFY_AUTH, includeArchived)
             rows = configs.collect { cfg ->
-                safeConfig(ec, cfg) + [isShared: readValue(cfg, "companyUserGroupId") != activeTenantUserGroupId]
+                safeConfig(ec, cfg) + [isShared: readValue(cfg, "companyUserGroupId") != activeTenantUserGroupId,
+                                       isArchived: readString(cfg, "isArchived") ?: "N", archivedDate: readValue(cfg, "archivedDate")]
             }
         }
 
@@ -352,13 +355,15 @@ class ShopifyAuthConfigSupport {
     static Map<String, Object> deleteAuthConfig(def ec, Object shopifyAuthConfigId) {
         String configId = normalize(shopifyAuthConfigId)
         boolean deleted = false
+        List<String> pausedAutomationIds = null
+        def config = null
 
         if (!configId) {
             ec.message.addError("Shopify auth config ID is required.")
         }
 
         if (!ec.message.hasError()) {
-            def config = findAuthConfig(ec, configId)
+            config = findAuthConfig(ec, configId)
             boolean isOwner = config != null && TenantAccessSupport.canAccessTenantRecord(ec, config)
 
             // Delete stays owner-only (decision 3's asymmetry): a peer may edit every field of a
@@ -369,25 +374,16 @@ class ShopifyAuthConfigSupport {
                     SharedConfigAccessSupport.CONFIG_TYPE_SHOPIFY_AUTH, config)) {
                 ec.message.addError("Shopify auth config '${configId}' is shared from another " +
                         "tenant. Stop sharing it instead of deleting it.")
-            } else if (!isOwner) {
+            } else if (!isOwner || ConnectionBin.isBinned(config)) {
+                // DAR-BE-420: a binned store is gone from view too, and binning it again would push its window out.
                 // DAR-BE-005 oracle collapse: a nonexistent config and one this tenant has no
                 // standing on (not owner, not a peer) must be indistinguishable to the caller —
                 // the pre-Task-7 behavior threw a distinguishing "not available in your active
                 // tenant" message for the foreign-owned case here.
-                //
-                // Task 13 invariant: this "not found" path (config == null included) sets
-                // ec.message.hasError(), which gates the SourceConfigEndpointAccess cleanup below
-                // the same as it gates the entity delete — so a config already gone (deleted
-                // out-of-band, bypassing this method) never has its access rows swept here. That is
-                // safe today only because SourceConfigEndpointAccess is new in this plan (no
-                // pre-existing orphans can exist) and both real delete paths route through this
-                // method. An out-of-band delete of the config row (e.g. direct DB deletion) would
-                // still orphan its access rows.
                 ec.message.addError("Shopify auth config '${configId}' was not found.")
             } else if (SharedConfigGrantSupport.hasActiveGrants(ec,
                     SharedConfigAccessSupport.CONFIG_TYPE_SHOPIFY_AUTH, configId)) {
-                // Task 9: even the owner cannot delete a config that still has active grants.
-                // configId is polymorphic with no DB FK, so a delete cascades nothing and every
+                // Task 9: even the owner cannot delete a config that still has active grants: every
                 // peer tenant's automation would break at run time with a confusing "not found"
                 // instead of failing loudly here. This branch is only reachable when isOwner is
                 // true — it runs strictly AFTER the standing check above.
@@ -404,36 +400,50 @@ class ShopifyAuthConfigSupport {
         }
 
         if (!ec.message.hasError()) {
-            // OC232 (DAR-BE-420, Shopify): the data kept for the connection goes with it, in the owner and in every tenant that
-            // ever read through it; shop/redact finds a store only through its connections, so it could not erase them later.
-            // A copy mid-refresh refuses (an error), and nothing is deleted.
-            def config = findAuthConfig(ec, configId)
-            ShopifyPrivacySupport.dropConnectionKeptData(ec, configId, normalize(config?.get("companyUserGroupId")))
-            // OC245 (Aditi 2026-11-29): its finding records stay until Shopify asks; the tombstone lets that redact find them.
-            if (!ec.message.hasError()) ShopifyPrivacySupport.recordDeletedConnection(ec, config)
+            // DAR-BE-420 (OC-420): the bin, not a delete. Its kept data, ID index rows and endpoint settings stay for a restore.
+            // Retention's CONNECTION_BIN purge drops them after the window (ShopifyPrivacySupport.dropConnectionKeptData, in the
+            // owner and every tenant ever granted it) and writes the tombstone then (recordDeletedConnection, OC245), so a later
+            // shop/redact still finds the evidence. Until then shop/redact finds the binned row itself and erases at once.
+            pausedAutomationIds = ConnectionBin.binConnection(ec, ENTITY_NAME, "shopifyAuthConfigId", configId,
+                    normalize(config?.get("companyUserGroupId")), ConnectionBin.systemsOf(ec, ENTITY_NAME, ShopifyPrivacySupport.KEPT_SYSTEMS))
         }
 
         if (!ec.message.hasError()) {
-            // SourceConfigEndpointAccess.configId is polymorphic, so nothing cascades. Delete explicitly, or a
-            // later config reusing this id silently inherits this one's disabled endpoints.
-            ec.entity.find(SourceEndpointAccessSupport.ENTITY_NAME)
-                    .condition("configTypeEnumId", SharedConfigAccessSupport.CONFIG_TYPE_SHOPIFY_AUTH)
-                    .condition("configId", configId)
-                    .deleteAll()
-
-            ec.service.sync()
-                    .name("delete#${ENTITY_NAME}")
-                    .parameters([shopifyAuthConfigId: configId])
-                    .disableAuthz()
-                    .call()
             deleted = true
-            ec.message.addMessage("Deleted Shopify auth config ${configId}.")
+            ec.message.addMessage("Moved Shopify auth config ${configId} to the bin. Restore it from Show archived.".toString())
         }
 
         return withEnvelope(ec, [
                 deleted                    : deleted,
                 deletedShopifyAuthConfigId : deleted ? configId : null,
+                binned                     : deleted ? true : null,
+                pausedAutomationIds        : deleted ? pausedAutomationIds : null,
         ].findAll { entry -> entry.value != null } as Map<String, Object>)
+    }
+
+    /**
+     * DAR-BE-420: brings a binned store back from the bin, with its kept data and endpoint settings. Owner only; one answer
+     * for missing, foreign and not binned. The automations its delete paused stay paused, so a restore never fires a run.
+     */
+    static Map<String, Object> restoreAuthConfig(def ec, Object shopifyAuthConfigId) {
+        String configId = normalize(shopifyAuthConfigId)
+        boolean restored = false
+        if (!configId) ec.message.addError("Shopify auth config ID is required.")
+        def config = null
+        if (!ec.message.hasError()) {
+            config = findAuthConfig(ec, configId)
+            if (!TenantAccessSupport.canAccessTenantRecord(ec, config) || !ConnectionBin.isBinned(config)) {
+                ec.message.addError("Shopify auth config '${configId}' was not found in the bin.".toString())
+            }
+        }
+        if (!ec.message.hasError()) {
+            TenantAccessSupport.requireActiveTenantRunAccess(ec, "Your active tenant only has view access for Shopify auth settings.")
+        }
+        if (!ec.message.hasError()) {
+            restored = ConnectionBin.binRow(ec, ENTITY_NAME, "shopifyAuthConfigId", configId, normalize(config.get("companyUserGroupId")), false)
+            ec.message.addMessage("Restored Shopify auth config ${configId}. Its automations stay paused until you resume them.".toString())
+        }
+        return withEnvelope(ec, [restored: restored])
     }
 
     private static Map<String, Object> withEnvelope(def ec, Map<String, Object> output = [:]) {

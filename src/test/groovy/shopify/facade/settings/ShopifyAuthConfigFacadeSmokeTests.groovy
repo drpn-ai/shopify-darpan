@@ -265,7 +265,8 @@ class ShopifyAuthConfigFacadeSmokeTests {
         assertTrue((Boolean) deleteResult.ok, deleteResult.errors?.toString())
         assertEquals(true, deleteResult.deleted)
         assertEquals(createdId, deleteResult.deletedShopifyAuthConfigId)
-        assertNull(findOne([shopifyAuthConfigId: createdId]))
+        assertEquals(true, deleteResult.binned)
+        assertEquals("Y", findOne([shopifyAuthConfigId: createdId]).isArchived, "DAR-BE-420: binned, not deleted")
 
         ec.message.clearErrors()
         ec.user.setPreference(TenantAccessSupport.ACTIVE_TENANT_PREFERENCE_KEY, KREWE)
@@ -276,50 +277,87 @@ class ShopifyAuthConfigFacadeSmokeTests {
     }
 
     /**
-     * OC232 (DAR-BE-420, Shopify): deleting a connection drops the data kept for it, in the owner and in every tenant that
-     * ever read through it (a revoked peer; an active grant blocks the delete), so a later shop/redact, which finds a store
-     * only through its connections, leaves nothing behind. Another connection's copy stays.
+     * DAR-BE-420 (OC-420): deleting a connection bins it. The data kept for it stays, in the owner and in a former peer that read
+     * through it, and no tombstone is written yet (the CONNECTION_BIN purge writes it, OC245). Restore brings it all back. A binned
+     * store is gone from the list, get and save, and lists only under Show archived and in the CLI's masked bin list.
      */
     @Test
-    void deletingAConnectionDropsWhatEveryTenantKeptThroughIt() {
+    void deletingAConnectionBinsItWithWhatEveryTenantKeptAndRestoreBringsItBack() {
         ec.user.setPreference(TenantAccessSupport.ACTIVE_TENANT_PREFERENCE_KEY, GORJANA)
-        Map<String, Object> created = saveFacade([description: "Kept delete", shopApiUrl: "https://kept-delete.myshopify.com/admin/api",
-                apiVersion: "2025-10", accessToken: "kept-delete-token", isActive: true])
-        assertTrue((Boolean) created.ok, created.errors?.toString())
-        String id = ((Map<String, Object>) created.savedShopifyAuthConfig).shopifyAuthConfigId
-        ec.entity.makeValue("moqui.basic.EnumerationType").setAll([enumTypeId: "DarpanSharedConfigType", description: "shared config types"]).createOrUpdate()
-        ec.entity.makeValue("moqui.basic.Enumeration").setAll([enumId: "SCFG_SHOPIFY_AUTH", description: "Shopify auth config",
-                enumTypeId: "DarpanSharedConfigType"]).createOrUpdate()
-        ec.entity.makeValue("darpan.auth.ConfigTenantAccess").setAll([configTypeEnumId: "SCFG_SHOPIFY_AUTH", configId: id, tenantUserGroupId: KREWE,
-                fromDate: TEST_FROM_DATE, thruDate: Timestamp.valueOf("2026-06-01 00:00:00")]).createOrUpdate()
+        String id = keptConnection("Kept bin", "https://kept-bin.myshopify.com/admin/api", "kept-bin-token")
         try {
-            keptCopy(GORJANA, "XDEL_DS_G", id)
-            keptCopy(KREWE, "XDEL_DS_K", id)
-            keptCopy(GORJANA, "XDEL_DS_OTHER", "GORJANA_SHOPIFY")
+            keptCopy(GORJANA, "XBIN_DS_G", id)
+            keptCopy(KREWE, "XBIN_DS_K", id)
             ec.message.clearErrors()
             Map<String, Object> deleted = deleteFacade(id)
             assertTrue((Boolean) deleted.ok, deleted.errors?.toString())
-            assertFalse(keptDataLeft(GORJANA, "XDEL_DS_G", id), "the owner's kept data goes with the connection")
-            assertFalse(keptDataLeft(KREWE, "XDEL_DS_K", id), "a former peer's kept data read through it goes too")
-            assertTrue(keptDataLeft(GORJANA, "XDEL_DS_OTHER", "GORJANA_SHOPIFY"), "another connection's copy stays")
+            assertEquals(true, deleted.binned)
+            assertEquals("Y", findOne([shopifyAuthConfigId: id]).isArchived)
+            assertTrue(keptDataLeft(GORJANA, "XBIN_DS_G", id), "the owner's kept data stays for a restore")
+            assertTrue(keptDataLeft(KREWE, "XBIN_DS_K", id), "a former peer's too")
+            assertEquals(0L, ec.entity.find("darpan.shopify.ShopifyDeletedConnection").condition("shopifyAuthConfigId", id).useCache(false).count(),
+                    "the tombstone is written at purge, not at bin")
+
+            // Gone from view: list, get, save, a second delete; Show archived and the masked bin list find it.
+            assertFalse(listRows(false)*.shopifyAuthConfigId.contains(id))
+            assertEquals("Y", (listRows(true).find { it.shopifyAuthConfigId == id } as Map)?.isArchived)
+            ec.message.clearErrors()
+            assertEquals(["Shopify auth config '${id}' was not found.".toString()], getFacade(id).errors)
+            ec.message.clearErrors()
+            assertEquals(["Shopify auth config '${id}' was not found.".toString()], deleteFacade(id).errors, "binning again would push its window out")
+            ec.message.clearErrors()
+            Map binnedEntry = ((List<Map>) ec.service.sync().name("facade.SettingsFacadeServices.list#BinnedConnections").disableAuthz().call()
+                    .connections).find { it.connectionId == id } as Map
+            assertEquals("facade.ShopifyFacadeServices.restore#ShopifyAuthConfig", binnedEntry?.restoreMethod)
+            assertEquals(["archivedDate", "connectionId", "connectionType", "name", "restoreMethod"], (binnedEntry.keySet() as List).sort())
+
+            ec.message.clearErrors()
+            Map<String, Object> restored = restoreFacade(id)
+            assertTrue((Boolean) restored.ok, restored.errors?.toString())
+            assertEquals(true, restored.restored)
+            assertEquals("N", findOne([shopifyAuthConfigId: id]).isArchived)
+            assertNull(findOne([shopifyAuthConfigId: id]).archivedDate)
+            assertTrue(keptDataLeft(GORJANA, "XBIN_DS_G", id), "restored with its kept data")
+            ec.message.clearErrors()
+            assertTrue(getFacade(id).ok as boolean)
         } finally {
-            ec.entity.find("darpan.auth.ConfigTenantAccess").condition("configId", id).deleteAll()
-            ec.entity.find("darpan.shopify.ShopifyDeletedConnection").condition("shopifyAuthConfigId", id).deleteAll()
-            ["darpan.idindex.RecordIdIndex", "darpan.idindex.RecordIdIndexCursor", "darpan.idindex.RecordIdIndexDrop", "darpan.dataset.DatasetRead",
-             "darpan.dataset.Dataset"].each { ec.entity.find(it).condition("companyUserGroupId", "in", [GORJANA, KREWE]).deleteAll() }
+            cleanKept(id)
         }
     }
 
     /**
-     * OC245 (Aditi 2026-11-29): deleting a connection leaves a tombstone, one row per tenant that read the store through it (the
-     * owner and a revoked peer), so a later shop/redact can still find and erase that store's audit evidence. It holds the store
-     * and the app, never the token; and shop/redact deletes it.
+     * OC-420 (Coordinator 20:21): shop/redact stays immediate, with no bin. A redact on a binned store still drops its kept data
+     * at once, in the owner and a former peer, and clears its token; the row stays binned (the purge removes it later).
      */
     @Test
-    void deletingAConnectionLeavesATombstoneForEveryTenantThatReadThroughIt() {
+    void aShopRedactOnABinnedStoreStillErasesAtOnce() {
         ec.user.setPreference(TenantAccessSupport.ACTIVE_TENANT_PREFERENCE_KEY, GORJANA)
-        Map<String, Object> created = saveFacade([description: "Tombstone", shopApiUrl: "https://Tomb-Stone.myshopify.com/admin/api",
-                apiVersion: "2025-10", accessToken: "tombstone-token", isActive: true])
+        String id = keptConnection("Redact bin", "https://Redact-Bin.myshopify.com/admin/api", "redact-bin-token")
+        try {
+            keptCopy(GORJANA, "XRB_DS_G", id)
+            keptCopy(KREWE, "XRB_DS_K", id)
+            ec.message.clearErrors()
+            assertTrue((Boolean) deleteFacade(id).ok)
+
+            ec.message.clearErrors()
+            Map out = ec.service.sync().name("privacy.ShopifyPrivacyRequestServices.redact#Shop")
+                    .parameters([shopDomain: "redact-bin.myshopify.com"]).disableAuthz().call()
+            assertFalse(ec.message.hasError(), ec.message.errorsString)
+            assertTrue(((Map) out.result.keptCopiesDropped).keySet().containsAll([GORJANA, KREWE]))
+            assertFalse(keptDataLeft(GORJANA, "XRB_DS_G", id), "the owner's kept data goes at once")
+            assertFalse(keptDataLeft(KREWE, "XRB_DS_K", id), "the former peer's too")
+            def row = findOne([shopifyAuthConfigId: id])
+            assertNull(row.accessToken, "the token is cleared")
+            assertEquals("Y", row.isArchived, "still binned; the purge removes the row")
+        } finally {
+            cleanKept(id)
+        }
+    }
+
+    /** A store this tenant (GORJANA) owns, once shared with KREWE and since revoked. */
+    private String keptConnection(String description, String shopApiUrl, String token) {
+        Map<String, Object> created = saveFacade([description: description, shopApiUrl: shopApiUrl, apiVersion: "2025-10",
+                accessToken: token, isActive: true])
         assertTrue((Boolean) created.ok, created.errors?.toString())
         String id = ((Map<String, Object>) created.savedShopifyAuthConfig).shopifyAuthConfigId
         ec.entity.makeValue("moqui.basic.EnumerationType").setAll([enumTypeId: "DarpanSharedConfigType", description: "shared config types"]).createOrUpdate()
@@ -327,29 +365,14 @@ class ShopifyAuthConfigFacadeSmokeTests {
                 enumTypeId: "DarpanSharedConfigType"]).createOrUpdate()
         ec.entity.makeValue("darpan.auth.ConfigTenantAccess").setAll([configTypeEnumId: "SCFG_SHOPIFY_AUTH", configId: id, tenantUserGroupId: KREWE,
                 fromDate: TEST_FROM_DATE, thruDate: Timestamp.valueOf("2026-06-01 00:00:00")]).createOrUpdate()
-        try {
-            ec.message.clearErrors()
-            Map<String, Object> deleted = deleteFacade(id)
-            assertTrue((Boolean) deleted.ok, deleted.errors?.toString())
-            List rows = ec.entity.find("darpan.shopify.ShopifyDeletedConnection").condition("shopifyAuthConfigId", id).useCache(false).list()
-            assertEquals([GORJANA, KREWE] as Set, rows*.tenantUserGroupId as Set, "the owner and the revoked peer")
-            assertEquals(["tomb-stone.myshopify.com"], rows*.shopDomain.unique())
-            assertTrue(rows.every { it.deletedDate != null })
-            assertEquals(["shopifyAuthConfigId", "tenantUserGroupId", "shopDomain", "shopifyAppId", "deletedDate"] as Set,
-                    ec.entity.getEntityDefinition("darpan.shopify.ShopifyDeletedConnection").getAllFieldNames()
-                            .findAll { !(it in ["lastUpdatedStamp"]) } as Set, "minimal fields: no token, no secret")
+        return id
+    }
 
-            ec.message.clearErrors()
-            Map out = ec.service.sync().name("privacy.ShopifyPrivacyRequestServices.redact#Shop")
-                    .parameters([shopDomain: "tomb-stone.myshopify.com"]).disableAuthz().call()
-            assertFalse(ec.message.hasError(), ec.message.errorsString)
-            assertTrue(((Map) out.result.deletedByTenant).keySet().containsAll([GORJANA, KREWE]))
-            assertEquals(0L, ec.entity.find("darpan.shopify.ShopifyDeletedConnection").condition("shopifyAuthConfigId", id).useCache(false).count(),
-                    "shop/redact deletes the tombstone")
-        } finally {
-            ec.entity.find("darpan.auth.ConfigTenantAccess").condition("configId", id).deleteAll()
-            ec.entity.find("darpan.shopify.ShopifyDeletedConnection").condition("shopifyAuthConfigId", id).deleteAll()
-        }
+    private void cleanKept(String id) {
+        ec.entity.find("darpan.auth.ConfigTenantAccess").condition("configId", id).deleteAll()
+        ec.entity.find("darpan.shopify.ShopifyDeletedConnection").condition("shopifyAuthConfigId", id).deleteAll()
+        ["darpan.idindex.RecordIdIndex", "darpan.idindex.RecordIdIndexCursor", "darpan.idindex.RecordIdIndexDrop", "darpan.dataset.DatasetRead",
+         "darpan.dataset.Dataset"].each { ec.entity.find(it).condition("companyUserGroupId", "in", [GORJANA, KREWE]).deleteAll() }
     }
 
     private void keptCopy(String t, String datasetId, String connection) {
@@ -411,6 +434,16 @@ class ShopifyAuthConfigFacadeSmokeTests {
             .parameters(parameters)
             .disableAuthz()
             .call()
+    }
+
+    private Map<String, Object> restoreFacade(String configId) {
+        return (Map<String, Object>) ec.service.sync().name("facade.ShopifyFacadeServices.restore#ShopifyAuthConfig")
+            .parameters([shopifyAuthConfigId: configId]).disableAuthz().call()
+    }
+
+    private List<Map> listRows(boolean includeArchived) {
+        return (List<Map>) ec.service.sync().name("facade.ShopifyFacadeServices.list#ShopifyAuthConfigs")
+            .parameters([includeArchived: includeArchived, pageSize: 200]).disableAuthz().call().shopifyAuthConfigs
     }
 
     private Map<String, Object> deleteFacade(String configId) {

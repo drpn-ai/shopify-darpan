@@ -125,6 +125,23 @@ class ShopifyInstallSmokeTests {
         assertEquals("shpat_new_c2", rows.first().accessToken)
     }
 
+    /** DAR-BE-420 P1: re-installing a binned store restores that same row (never a second connection), with fresh tokens. */
+    @Test
+    void reinstallingABinnedStoreRestoresItsConnection() {
+        ShopifyInstallSupport.handleCallback(ec, signed([code: "c5", shop: SHOP, state: beginState(SHOP)]))
+        String id = installedRow().shopifyAuthConfigId as String
+        assertTrue(darpan.facade.common.ConnectionBin.binRow(ec, "darpan.shopify.ShopifyAuthConfig", "shopifyAuthConfigId", id, OWNER))
+        assertEquals("Y", installedRow().isArchived)
+
+        assertTrue(ShopifyInstallSupport.handleCallback(ec, signed([code: "c6", shop: SHOP, state: beginState(SHOP)])).endsWith("shopify=connected"))
+
+        List rows = ec.entity.find("darpan.shopify.ShopifyAuthConfig").condition("shopifyAppId", APP_ID).useCache(false).list()
+        assertEquals([id], rows*.shopifyAuthConfigId, "the same connection, never a second one")
+        assertEquals("N", rows.first().isArchived)
+        assertNull(rows.first().archivedDate, "retention can never take it")
+        assertEquals("shpat_new_c6", rows.first().accessToken)
+    }
+
     @Test
     void theCallbackStoresTheInstallWithNoSessionAndAuthzOn() {
         // Live test 2026-11-13 found this: the real callback has no user and authz on, and the create was refused
