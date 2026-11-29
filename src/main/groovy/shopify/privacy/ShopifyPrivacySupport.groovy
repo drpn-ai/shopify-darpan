@@ -127,6 +127,16 @@ class ShopifyPrivacySupport {
         return tenants.size()
     }
 
+    /** DAR-BE-420: recordDeletedConnection for a connection named by id (retention's CONNECTION_BIN purge, before the row goes). */
+    static int recordDeletedConnectionById(def ec, Object shopifyAuthConfigId) {
+        String configId = normalize(shopifyAuthConfigId)
+        if (!configId) return 0
+        def config = TenantScopedFinder.findGlobalUnscoped(ec, ShopifyInstallSupport.CONFIG_ENTITY,
+                "connection purge: the binned connection retention is about to delete, named by id; its tenants come from it")
+                ?.condition("shopifyAuthConfigId", configId)?.useCache(false)?.one()
+        return config == null ? 0 : recordDeletedConnection(ec, config)
+    }
+
     /** OC245: the store's tombstones (through the signing app when one is named), the same way storeConnections finds live ones. */
     private static def tombstoneFind(def ec, String shop, String appId) {
         def find = TenantScopedFinder.findGlobalUnscoped(ec, TOMBSTONE_ENTITY,

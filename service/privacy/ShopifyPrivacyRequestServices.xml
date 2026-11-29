@@ -44,4 +44,17 @@
             <set field="result" from="shopify.privacy.ShopifyPrivacySupport.redactShop(ec, shopDomain, shopifyAppId)"/>
         </actions>
     </service>
+
+    <service verb="record" noun="DeletedConnection" allow-remote="false">
+        <description>DAR-BE-420 (OC245 at purge): before retention's CONNECTION_BIN purge deletes a binned store, record every
+            tenant that read the store through it (the owner and every tenant ever granted it), so a later shop/redact still finds
+            and erases that store's audit evidence. Called by darpan.retention.ConnectionBinPurge by name.</description>
+        <in-parameters>
+            <parameter name="shopifyAuthConfigId" required="true"/>
+        </in-parameters>
+        <out-parameters><parameter name="tombstones" type="Integer"/></out-parameters>
+        <actions>
+            <set field="tombstones" from="shopify.privacy.ShopifyPrivacySupport.recordDeletedConnectionById(ec, shopifyAuthConfigId)"/>
+        </actions>
+    </service>
 </services>
