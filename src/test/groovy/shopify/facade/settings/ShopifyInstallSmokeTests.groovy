@@ -142,6 +142,29 @@ class ShopifyInstallSmokeTests {
         assertEquals("shpat_new_c6", rows.first().accessToken)
     }
 
+    /** S2b (Session 022 review): a token read on a thread with no context makes one and destroys it; nothing is left behind. */
+    @Test
+    void aTokenReadOnAThreadWithNoContextLeavesNoContextBehind() {
+        def ecfi = (org.moqui.impl.context.ExecutionContextFactoryImpl) org.moqui.Moqui.getExecutionContextFactory()
+        String token = null
+        long threadId = -1L
+        Throwable failure = null
+        Thread reader = new Thread({
+            threadId = Thread.currentThread().id
+            try { token = ShopifyTokenSupport.currentAccessToken(null, "PASTED_TOKEN_CONFIG") } catch (Throwable t) { failure = t }
+        })
+        reader.start()
+        reader.join(30_000L)
+        assertNull(failure, "${failure}")
+        assertEquals("shpat_pasted", token)
+        assertFalse(ecfi.activeContextMap.containsKey(threadId), "the context made for the read is destroyed")
+
+        // A thread that already has its context keeps it: the read does not destroy what it did not make.
+        def own = ec
+        assertEquals("shpat_pasted", ShopifyTokenSupport.currentAccessToken(null, "PASTED_TOKEN_CONFIG"))
+        assertTrue(ecfi.activeContext.get().is(own), "the caller's own context is untouched")
+    }
+
     @Test
     void theCallbackStoresTheInstallWithNoSessionAndAuthzOn() {
         // Live test 2026-11-13 found this: the real callback has no user and authz on, and the create was refused

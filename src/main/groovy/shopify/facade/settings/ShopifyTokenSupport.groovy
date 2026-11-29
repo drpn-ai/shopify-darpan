@@ -2,6 +2,7 @@ package shopify.facade.settings
 
 import darpan.facade.common.TenantScopedFinder
 import org.moqui.Moqui
+import org.moqui.impl.context.ExecutionContextFactoryImpl
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 
@@ -58,8 +59,21 @@ class ShopifyTokenSupport {
      * due. Returns null when there is no usable token; the transport then reports it as not configured.
      */
     static String currentAccessToken(def ec, String configId) {
-        def context = ec ?: Moqui.getExecutionContext()
-        if (context == null || !configId) return null
+        if (!configId) return null
+        if (ec != null) return currentAccessTokenIn(ec, configId)
+        // The transport's token supplier runs on whatever thread reads (a bulk read's worker, too). A context made here for a
+        // thread that had none is destroyed here; one the thread already had belongs to its owner (S2b, Session 022 review).
+        def ecfi = (ExecutionContextFactoryImpl) Moqui.getExecutionContextFactory()
+        if (ecfi == null) return null
+        boolean madeHere = ecfi.activeContext.get() == null
+        try {
+            return currentAccessTokenIn(ecfi.getExecutionContext(), configId)
+        } finally {
+            if (madeHere) ecfi.destroyActiveExecutionContext()
+        }
+    }
+
+    private static String currentAccessTokenIn(def context, String configId) {
         def config = findConfig(context, configId, false)
         if (config == null) return null
         if (!needsRefresh(config, context.user.nowTimestamp)) return normalize(config.accessToken)
