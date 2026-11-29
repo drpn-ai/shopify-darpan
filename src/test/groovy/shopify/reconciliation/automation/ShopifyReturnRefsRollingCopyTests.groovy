@@ -251,7 +251,21 @@ class ShopifyReturnRefsRollingCopyTests {
         }
     }
 
+    /**
+     * DAR-OPS-029 (after darpan OC164): store#Dataset resolves its source config like any API source (owner or shared,
+     * active, enabled), so each connection a copy reads through exists as A's own active Shopify config.
+     */
+    private void ensureConfig(String conn) {
+        def existing = ec.entity.find("darpan.shopify.ShopifyAuthConfig").condition("shopifyAuthConfigId", conn)
+                .disableAuthz().useCache(false).one()
+        if (existing != null) return
+        ec.entity.makeValue("darpan.shopify.ShopifyAuthConfig").setAll([shopifyAuthConfigId: conn, companyUserGroupId: A,
+                description: conn, shopApiUrl: "https://${conn}.myshopify.com/admin/api".toString(), apiVersion: "2026-01",
+                isActive: "Y", canReadOrders: "Y"]).create()
+    }
+
     private String rollingReturnRefs(String conn) {
+        ensureConfig(conn)
         Map stored = underFacadeGrant("dataset.DatasetServices.store#Dataset", [systemEnumId: SYSTEM, sourceConfigId: conn,
                 options: [:], idField: ID_FIELD, windowField: "createdAt", readRuleEnumId: "DRR_ROLLING"])
         assertEquals([], stored.errors)
