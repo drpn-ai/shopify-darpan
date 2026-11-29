@@ -63,6 +63,23 @@
         <field name="lastUpdatedDate" type="date-time"/>
     </entity>
 
+    <!-- DAR-OPS-029 OC245 (Aditi 2026-11-29) -->
+    <entity entity-name="ShopifyDeletedConnection" package="darpan.shopify" short-alias="shopifyDeletedConnection" use="transactional" cache="never">
+        <description>What is left of a deleted Shopify connection: one row per tenant that read the store through it (its owner
+            and every tenant ever granted it, revoked grants included). A finding record names the connection that read it
+            (AuditFindingRecord.sourceConfigId), so a later shop/redact or customers/redact still finds the store's evidence in
+            each of those tenants after the connection is gone. Holds no token or other secret. Written by
+            ShopifyAuthConfigSupport.deleteAuthConfig, read only by ShopifyPrivacySupport (findGlobalUnscoped, explicit
+            conditions), and deleted by shop/redact once it has erased the store's records. Not a config: it never travels
+            between instances.</description>
+        <field name="shopifyAuthConfigId" type="id" is-pk="true"/>
+        <field name="tenantUserGroupId" type="id" is-pk="true"/>
+        <field name="shopDomain" type="text-medium" cannot-be-null="true"><description>name.myshopify.com, lower case.</description></field>
+        <field name="shopifyAppId" type="id"><description>The app the connection was installed through; null for a pasted token.</description></field>
+        <field name="deletedDate" type="date-time"/>
+        <index name="SHOPIFY_DEL_CONN_SHOP"><index-field name="shopDomain"/></index>
+    </entity>
+
     <!-- DAR-BE-275 -->
     <entity entity-name="ShopifyInstallState" package="darpan.shopify" short-alias="shopifyInstallState" use="transactional" cache="never">
         <description>A single-use CSRF token for one in-flight Shopify app install. The install

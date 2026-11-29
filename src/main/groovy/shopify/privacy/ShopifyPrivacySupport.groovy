@@ -23,8 +23,9 @@ import static darpan.common.ValueSupport.normalize
  * Shopify (AuditFindingRecord with systemEnumId SHOPIFY; recordData holds the full source record, and findings from
  * before DAR-BE-260 may hold email and address). Records read from HotWax or NetSuite are the merchant's other
  * systems' data and are not touched. Kept copies and ID-index rows (darpan's dataset store) are kept past any retention, so
- * both redacts drop the store's (OC92, OC232), and so does deleting the connection (ShopifyAuthConfigSupport.deleteAuthConfig),
- * since a redact finds a store only through its connections.</p>
+ * both redacts drop the store's (OC92, OC232), and so does deleting the connection (ShopifyAuthConfigSupport.deleteAuthConfig).
+ * Finding records stay with their findings until Shopify asks: a deleted connection leaves a tombstone
+ * (ShopifyDeletedConnection, OC245) naming every tenant that read through it, so a later redact still finds them.</p>
  *
  * <p><strong>Tenants.</strong> The store is found through ShopifyAuthConfig.shopApiUrl, across every tenant that
  * connects it and every tenant ever granted one of those connections (OC204: a peer reads through the owner's config id);
@@ -35,6 +36,7 @@ class ShopifyPrivacySupport {
     private static final Logger logger = LoggerFactory.getLogger(ShopifyPrivacySupport)
 
     static final String RECORD_ENTITY = "darpan.audit.AuditFindingRecord"
+    static final String TOMBSTONE_ENTITY = "darpan.shopify.ShopifyDeletedConnection"
     static final String SHOPIFY_SYSTEM = "SHOPIFY"
 
     static final String CONFIG_TYPE = SharedConfigAccessSupport.CONFIG_TYPE_SHOPIFY_AUTH
@@ -104,9 +106,51 @@ class ShopifyPrivacySupport {
         return dropped
     }
 
-    /** The tenants holding the store's data: owners and peers of its connections (OC204). */
-    private static Set<String> tenantsForShop(def ec, Object rawShopDomain, String appId = null) {
-        return tenantsOf(ec, storeConnections(ec, rawShopDomain, appId))
+    /**
+     * OC245 (Aditi 2026-11-29): before a connection is deleted, record every tenant that read the store through it (tenantsOf:
+     * the owner and every tenant ever granted it), so a later redact still finds the finding records that name it. A connection
+     * whose URL names no store could never be found by a redact, and leaves nothing. Returns how many rows were written.
+     */
+    static int recordDeletedConnection(def ec, def config) {
+        String shop = ShopifyTokenSupport.shopDomainOf(config?.get("shopApiUrl"))
+        String configId = normalize(config?.get("shopifyAuthConfigId")), owner = normalize(config?.get("companyUserGroupId"))
+        if (!shop || !configId || !owner) return 0
+        Set<String> tenants = tenantsOf(ec, [(configId): owner])
+        Timestamp now = ec.user.nowTimestamp
+        ShopifyInstallSupport.withAuthzLifted(ec) { ->
+            tenants.each { String tenantId ->
+                ec.entity.makeValue(TOMBSTONE_ENTITY).setAll([shopifyAuthConfigId: configId, tenantUserGroupId: tenantId, shopDomain: shop,
+                        shopifyAppId: normalize(config.get("shopifyAppId")), deletedDate: now]).createOrUpdate()
+            }
+        }
+        return tenants.size()
+    }
+
+    /** OC245: the store's tombstones (through the signing app when one is named), the same way storeConnections finds live ones. */
+    private static def tombstoneFind(def ec, String shop, String appId) {
+        def find = TenantScopedFinder.findGlobalUnscoped(ec, TOMBSTONE_ENTITY,
+                "privacy request: the store's deleted connections; each tenant is then handled with its own condition")
+                ?.condition("shopDomain", shop)?.useCache(false)
+        return appId ? find?.condition("shopifyAppId", appId) : find
+    }
+
+    /**
+     * Everything that reads or read the store: its live connections (configId -> owner), every config id it was read through,
+     * deleted ones included (OC245), and every tenant holding its data: owners and peers of the live connections (OC204) and
+     * each tenant a deleted one names.
+     */
+    private static Map storeReach(def ec, Object rawShopDomain, String appId = null) {
+        String shop = normalize(rawShopDomain)?.toLowerCase(Locale.ROOT)
+        Map<String, String> live = storeConnections(ec, shop, appId)
+        Set<String> configIds = new LinkedHashSet<String>(live.keySet())
+        Set<String> tenants = tenantsOf(ec, live)
+        if (ShopifyInstallSupport.isValidShopDomain(shop)) {
+            ((tombstoneFind(ec, shop, appId)?.list() ?: []) as List).each {
+                configIds.add(normalize(it.shopifyAuthConfigId)); tenants.add(normalize(it.tenantUserGroupId))
+            }
+        }
+        configIds.remove(null); tenants.remove(null)
+        return [shop: shop, live: live, configIds: configIds as List<String>, tenants: tenants]
     }
 
     /** OC204: whether this tenant still reads another Shopify connection through a live grant (one not to this store). */
@@ -150,7 +194,7 @@ class ShopifyPrivacySupport {
     static Map<String, Object> reportCustomerData(def ec, Object shopDomain, Object orderIds) {
         Set<String> forms = orderIdForms(orderIds)
         Map<String, List<Map>> byTenant = [:]
-        tenantsForShop(ec, shopDomain).each { String tenantId ->
+        ((Set<String>) storeReach(ec, shopDomain).tenants).each { String tenantId ->
             if (!forms) { byTenant[tenantId] = []; return }
             byTenant[tenantId] = ((recordFind(ec, tenantId, forms, "privacy data request: explicit companyUserGroupId condition applied")
                     ?.list() ?: []) as List).collect { [findingId: it.findingId, recordType: it.recordType, recordId: it.recordId,
@@ -170,11 +214,11 @@ class ShopifyPrivacySupport {
         Set<String> forms = orderIdForms(orderIds)
         Map<String, Long> deleted = [:]
         Map<String, Integer> keptDropped = [:]
-        Map<String, String> connections = storeConnections(ec, shopDomain)
-        tenantsOf(ec, connections).each { String tenantId ->
+        Map reach = storeReach(ec, shopDomain)
+        ((Set<String>) reach.tenants).each { String tenantId ->
             deleted[tenantId] = forms ? (recordFind(ec, tenantId, forms, "privacy customer redact: explicit companyUserGroupId condition applied")
                     ?.deleteAll() ?: 0L) as Long : 0L
-            keptDropped[tenantId] = forms ? dropKeptData(ec, tenantId, connections.keySet()) : 0
+            keptDropped[tenantId] = forms ? dropKeptData(ec, tenantId, (List<String>) reach.configIds) : 0
             if (ec.message.hasError()) throw new IllegalStateException(ec.message.errorsString)
         }
         if (!deleted) logger.info("Shopify customer redact for an unknown store; nothing held")
@@ -186,18 +230,22 @@ class ShopifyPrivacySupport {
      * shop/redact (48 hours after uninstall): clear the store's tokens on every connection to it, and delete the tenant's
      * Shopify finding records. Findings do not say which store they came from, so when the tenant still connects
      * ANOTHER Shopify store the records are kept and the tenant is listed for a person to review rather than deleting
-     * the other store's audit data.
+     * the other store's audit data. OC245: a deleted connection's tenants are reached through its tombstone, which goes once
+     * every tenant's records are erased (a failure keeps it, and Shopify retries).
      */
     static Map<String, Object> redactShop(def ec, Object rawShopDomain, Object rawAppId = null) {
         String shop = normalize(rawShopDomain)?.toLowerCase(Locale.ROOT)
         String appId = normalize(rawAppId)
-        Map<String, Object> out = [shopDomain: shop, connectionsCleared: 0, deletedByTenant: [:], keptCopiesDropped: [:], needsReview: []]
-        Map<String, String> connections = storeConnections(ec, shop, appId)
-        Set<String> tenants = tenantsOf(ec, connections)
+        Map<String, Object> out = [shopDomain: shop, connectionsCleared: 0, deletedByTenant: [:], keptCopiesDropped: [:], needsReview: [],
+                                   deletedConnectionsCleared: 0]
+        Map reach = storeReach(ec, shop, appId)
+        Map<String, String> connections = (Map<String, String>) reach.live
+        Set<String> tenants = (Set<String>) reach.tenants
         if (!tenants) { logger.info("Shopify shop redact for an unknown store; nothing held"); return out }
         // DAR-BE-284: records and kept data that say which connection read them go exactly when it was this store's. OC204: for
-        // every tenant that read through it, the owner and every peer (a peer's records carry the owner's config id).
-        List<String> storeConfigIds = connections.keySet() as List<String>
+        // every tenant that read through it, the owner and every peer (a peer's records carry the owner's config id). OC245:
+        // a deleted connection's too.
+        List<String> storeConfigIds = (List<String>) reach.configIds
         tenants.each { String tenantId ->
             List configs = ((TenantScopedFinder.findGlobalUnscoped(ec, ShopifyInstallSupport.CONFIG_ENTITY,
                             "privacy shop redact: this tenant's connections, explicit companyUserGroupId condition applied")
@@ -235,6 +283,8 @@ class ShopifyPrivacySupport {
             }
             (out.deletedByTenant as Map)[tenantId] = deleted
         }
+        def tombstones = tombstoneFind(ec, shop, appId)
+        if (tombstones != null) out.deletedConnectionsCleared = ShopifyInstallSupport.withAuthzLifted(ec) { -> tombstones.deleteAll() } as int
         return out
     }
 }

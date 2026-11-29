@@ -407,7 +407,10 @@ class ShopifyAuthConfigSupport {
             // OC232 (DAR-BE-420, Shopify): the data kept for the connection goes with it, in the owner and in every tenant that
             // ever read through it; shop/redact finds a store only through its connections, so it could not erase them later.
             // A copy mid-refresh refuses (an error), and nothing is deleted.
-            ShopifyPrivacySupport.dropConnectionKeptData(ec, configId, normalize(findAuthConfig(ec, configId)?.get("companyUserGroupId")))
+            def config = findAuthConfig(ec, configId)
+            ShopifyPrivacySupport.dropConnectionKeptData(ec, configId, normalize(config?.get("companyUserGroupId")))
+            // OC245 (Aditi 2026-11-29): its finding records stay until Shopify asks; the tombstone lets that redact find them.
+            if (!ec.message.hasError()) ShopifyPrivacySupport.recordDeletedConnection(ec, config)
         }
 
         if (!ec.message.hasError()) {

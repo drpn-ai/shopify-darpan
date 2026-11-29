@@ -304,8 +304,51 @@ class ShopifyAuthConfigFacadeSmokeTests {
             assertTrue(keptDataLeft(GORJANA, "XDEL_DS_OTHER", "GORJANA_SHOPIFY"), "another connection's copy stays")
         } finally {
             ec.entity.find("darpan.auth.ConfigTenantAccess").condition("configId", id).deleteAll()
+            ec.entity.find("darpan.shopify.ShopifyDeletedConnection").condition("shopifyAuthConfigId", id).deleteAll()
             ["darpan.idindex.RecordIdIndex", "darpan.idindex.RecordIdIndexCursor", "darpan.idindex.RecordIdIndexDrop", "darpan.dataset.DatasetRead",
              "darpan.dataset.Dataset"].each { ec.entity.find(it).condition("companyUserGroupId", "in", [GORJANA, KREWE]).deleteAll() }
+        }
+    }
+
+    /**
+     * OC245 (Aditi 2026-11-29): deleting a connection leaves a tombstone, one row per tenant that read the store through it (the
+     * owner and a revoked peer), so a later shop/redact can still find and erase that store's audit evidence. It holds the store
+     * and the app, never the token; and shop/redact deletes it.
+     */
+    @Test
+    void deletingAConnectionLeavesATombstoneForEveryTenantThatReadThroughIt() {
+        ec.user.setPreference(TenantAccessSupport.ACTIVE_TENANT_PREFERENCE_KEY, GORJANA)
+        Map<String, Object> created = saveFacade([description: "Tombstone", shopApiUrl: "https://Tomb-Stone.myshopify.com/admin/api",
+                apiVersion: "2025-10", accessToken: "tombstone-token", isActive: true])
+        assertTrue((Boolean) created.ok, created.errors?.toString())
+        String id = ((Map<String, Object>) created.savedShopifyAuthConfig).shopifyAuthConfigId
+        ec.entity.makeValue("moqui.basic.EnumerationType").setAll([enumTypeId: "DarpanSharedConfigType", description: "shared config types"]).createOrUpdate()
+        ec.entity.makeValue("moqui.basic.Enumeration").setAll([enumId: "SCFG_SHOPIFY_AUTH", description: "Shopify auth config",
+                enumTypeId: "DarpanSharedConfigType"]).createOrUpdate()
+        ec.entity.makeValue("darpan.auth.ConfigTenantAccess").setAll([configTypeEnumId: "SCFG_SHOPIFY_AUTH", configId: id, tenantUserGroupId: KREWE,
+                fromDate: TEST_FROM_DATE, thruDate: Timestamp.valueOf("2026-06-01 00:00:00")]).createOrUpdate()
+        try {
+            ec.message.clearErrors()
+            Map<String, Object> deleted = deleteFacade(id)
+            assertTrue((Boolean) deleted.ok, deleted.errors?.toString())
+            List rows = ec.entity.find("darpan.shopify.ShopifyDeletedConnection").condition("shopifyAuthConfigId", id).useCache(false).list()
+            assertEquals([GORJANA, KREWE] as Set, rows*.tenantUserGroupId as Set, "the owner and the revoked peer")
+            assertEquals(["tomb-stone.myshopify.com"], rows*.shopDomain.unique())
+            assertTrue(rows.every { it.deletedDate != null })
+            assertEquals(["shopifyAuthConfigId", "tenantUserGroupId", "shopDomain", "shopifyAppId", "deletedDate"] as Set,
+                    ec.entity.getEntityDefinition("darpan.shopify.ShopifyDeletedConnection").getAllFieldNames()
+                            .findAll { !(it in ["lastUpdatedStamp"]) } as Set, "minimal fields: no token, no secret")
+
+            ec.message.clearErrors()
+            Map out = ec.service.sync().name("privacy.ShopifyPrivacyRequestServices.redact#Shop")
+                    .parameters([shopDomain: "tomb-stone.myshopify.com"]).disableAuthz().call()
+            assertFalse(ec.message.hasError(), ec.message.errorsString)
+            assertTrue(((Map) out.result.deletedByTenant).keySet().containsAll([GORJANA, KREWE]))
+            assertEquals(0L, ec.entity.find("darpan.shopify.ShopifyDeletedConnection").condition("shopifyAuthConfigId", id).useCache(false).count(),
+                    "shop/redact deletes the tombstone")
+        } finally {
+            ec.entity.find("darpan.auth.ConfigTenantAccess").condition("configId", id).deleteAll()
+            ec.entity.find("darpan.shopify.ShopifyDeletedConnection").condition("shopifyAuthConfigId", id).deleteAll()
         }
     }
 

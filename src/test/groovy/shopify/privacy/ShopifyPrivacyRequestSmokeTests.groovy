@@ -31,6 +31,7 @@ class ShopifyPrivacyRequestSmokeTests {
     private static final String D = "PRIV_D"
     private static final String SHOP = "priv-store.myshopify.com"
     private static final String OTHER_SHOP = "priv-other.myshopify.com"
+    private static final String TOMBSTONE = "darpan.shopify.ShopifyDeletedConnection"
     private ExecutionContext ec
 
     @BeforeAll
@@ -52,6 +53,7 @@ class ShopifyPrivacyRequestSmokeTests {
             ec.entity.find(it).condition("companyUserGroupId", "in", [A, B, C, D]).deleteAll()
         }
         ec.entity.find("darpan.auth.ConfigTenantAccess").condition("tenantUserGroupId", "in", [C, D]).deleteAll()
+        ec.entity.find(TOMBSTONE).condition("tenantUserGroupId", "in", [A, B, C, D]).deleteAll()
         ec.entity.find("darpan.shopify.ShopifyAuthConfig").condition("companyUserGroupId", "in", [A, B]).deleteAll()
         ["darpan.idindex.RecordIdIndex", "darpan.idindex.RecordIdIndexCursor", "darpan.idindex.RecordIdIndexDrop", "darpan.dataset.DatasetRead",
          "darpan.dataset.Dataset"].each {
@@ -218,6 +220,41 @@ class ShopifyPrivacyRequestSmokeTests {
         assertTrue(darpan.dataset.DatasetRefreshSupport.datasetDir(ec, A, "PRIV_DS_A_NS").exists(), "and its folder")
     }
 
+    /**
+     * OC245 (Aditi 2026-11-29, the tombstone): a deleted connection leaves a row for every tenant that read the store through it,
+     * a revoked peer included, even once its grant is purged. A later customers/redact and data request still reach those
+     * tenants and keep the tombstone; shop/redact erases the store's finding records in the owner and the peer, keeps another
+     * system's record, and then deletes the tombstone.
+     */
+    @Test
+    void aDeletedConnectionsRecordsAreErasedByALaterRedactAndTheTombstoneGoes() {
+        String gone = "${A}_CFG".toString()
+        peer(D, gone, java.sql.Timestamp.valueOf("2026-06-01 00:00:00"))
+        finding(A, "F8", [["SHOPIFY", "8001", null]], gone)
+        finding(D, "F9", [["SHOPIFY", "9001", null], ["OMS", "HC9001", "9001"]], gone)
+        finding(D, "F10", [["SHOPIFY", "9002", null]], gone)
+        // What deleteAuthConfig does before it deletes the row (its own test: ShopifyAuthConfigFacadeSmokeTests).
+        ShopifyPrivacySupport.recordDeletedConnection(ec, ec.entity.find("darpan.shopify.ShopifyAuthConfig")
+                .condition("shopifyAuthConfigId", gone).useCache(false).one())
+        ec.entity.find("darpan.shopify.ShopifyAuthConfig").condition("shopifyAuthConfigId", gone).deleteAll()
+        ec.entity.find("darpan.auth.ConfigTenantAccess").condition("configId", gone).deleteAll()
+        assertEquals([A, D] as Set, tombstones()*.tenantUserGroupId as Set, "the owner and the revoked peer")
+
+        Map report = (Map) call("report#CustomerData", [shopDomain: SHOP, orderIds: ["9001"]]).report
+        assertEquals(["9001"], ((List<Map>) ((Map) report.tenants)[D])*.recordId, "the data request reaches the peer")
+        Map customer = (Map) call("redact#Customer", [shopDomain: SHOP, orderIds: [9001]]).result
+        assertEquals(1L, ((Map) customer.deletedByTenant)[D], "customers/redact reaches the peer")
+        assertEquals(["9002"], shopifyRecordIds(D))
+        assertEquals(2, tombstones().size(), "customers/redact keeps the tombstone: the store can still send shop/redact")
+
+        Map shop = (Map) call("redact#Shop", [shopDomain: SHOP]).result
+        assertEquals([], shopifyRecordIds(D), "the peer's records read through the deleted connection are erased")
+        assertFalse(shopifyRecordIds(A).contains("8001"), "the owner's are erased")
+        assertTrue(records(D).any { it.systemEnumId == "OMS" }, "a HotWax record beside them stays")
+        assertTrue(((Map) shop.deletedByTenant).keySet().containsAll([A, D]))
+        assertEquals([], tombstones(), "the tombstone goes once the store's records are erased")
+    }
+
     @Test
     void idFormsCoverNumericAndGlobalIds() {
         assertEquals(["1001", "gid://shopify/Order/1001"] as Set, ShopifyPrivacySupport.orderIdForms(["gid://shopify/Order/1001"]))
@@ -281,6 +318,10 @@ class ShopifyPrivacyRequestSmokeTests {
                 ec.entity.find("darpan.idindex.RecordIdIndex").condition([companyUserGroupId: t, connectionId: connection]).useCache(false).count() > 0 ||
                 ec.entity.find("darpan.idindex.RecordIdIndexCursor").condition([companyUserGroupId: t, connectionId: connection]).useCache(false).count() > 0 ||
                 darpan.dataset.DatasetRefreshSupport.datasetDir(ec, t, datasetId).exists()
+    }
+
+    private List tombstones() {
+        return ec.entity.find(TOMBSTONE).condition("shopDomain", SHOP).useCache(false).list()
     }
 
     private List records(String t) {
