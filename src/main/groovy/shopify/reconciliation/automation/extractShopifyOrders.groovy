@@ -7,6 +7,7 @@ import shopify.graphql.ShopifySourceCatalog
 // fine (Groovy treats it as a dynamic property) and fails only at RUNTIME. Import every support class.
 import shopify.reconciliation.automation.ShopifyExtractSupport
 import shopify.reconciliation.automation.ShopifyOrderPaymentSignal
+import shopify.reconciliation.automation.ShopifyOrderFlags
 import shopify.reconciliation.automation.ShopifyOrderLinesNesting
 
 import java.sql.Timestamp
@@ -37,6 +38,8 @@ Closure<Map<String, Object>> normalizeShopifyOrderRecord = { Map<String, Object>
     normalizedRecord.transactionIds = ShopifyOrderPaymentSignal.transactionIds(normalizedRecord.transactions)
     // DAR-BE-125 (R20): Y only when Shopify fulfilled the whole order; compared against HotWax isCompleted.
     normalizedRecord.isFulfilled = normalize(normalizedRecord.displayFulfillmentStatus) == "FULFILLED" ? "Y" : "N"
+    // DAR-BE-434 (RAILS R13): compared against HotWax isCancelled ("isCancelled requires isCancelled").
+    normalizedRecord.isCancelled = ShopifyOrderFlags.isCancelled(normalizedRecord.cancelledAt)
     // DAR-BE-251: units ordered, compared against HotWax itemQuantity (the sum of its item rows' quantities).
     if (normalizedRecord.subtotalLineItemsQuantity != null) normalizedRecord.itemQuantity = normalize(normalizedRecord.subtotalLineItemsQuantity)
     return normalizedRecord
