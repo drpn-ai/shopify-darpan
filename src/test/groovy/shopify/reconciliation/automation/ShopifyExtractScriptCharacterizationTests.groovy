@@ -131,6 +131,25 @@ class ShopifyExtractScriptCharacterizationTests {
     }
 
     @Test
+    void anOrderCarriesShopifysReturnStatusSoAnExchangeHeldForItsReturnCanBeToldApart() {
+        // DRP-172 (gorjana #GOR197507386): an online exchange adds its line to the ORIGINAL order and Shopify holds it until
+        // the return arrives. The orders read selects Order.returnStatus and every record carries it, so a cause can read
+        // ON_HOLD + IN_PROGRESS as "waits for its return" and an ON_HOLD order with no return as a real hold.
+        bulkResponder = { -> [ok: true, bulkOperation: [id: "gid://shopify/BulkOperation/9", status: "COMPLETED"], records: [
+                [id: "gid://shopify/Order/19027721846915", name: "#GOR197507386", displayFulfillmentStatus: "ON_HOLD",
+                 returnStatus: "IN_PROGRESS", transactions: []],
+                [id: "gid://shopify/Order/3002", name: "#3002", displayFulfillmentStatus: "ON_HOLD",
+                 returnStatus: "NO_RETURN", transactions: []],
+        ]] }
+        Map result = call("extract#ShopifyOrders", "orders-return-status", window())
+        assertEquals([], result.errors)
+        assertTrue(bulkCalls[-1].queryDocument.toString().contains("returnStatus"), "the orders read selects returnStatus")
+        List<Map> written = records(result)
+        assertEquals([["19027721846915", "ON_HOLD", "IN_PROGRESS", "N"], ["3002", "ON_HOLD", "NO_RETURN", "N"]],
+                written.collect { [it.id, it.displayFulfillmentStatus, it.returnStatus, it.isFulfilled] })
+    }
+
+    @Test
     void ordersWithLineItemsSelectTheLinesAndPutEachUnderItsOrder() {
         // DAR-BE-368: asked withLineItems, the bulk query selects the lines and each order carries its own; off, it selects none.
         bulkResponder = { -> [ok: true, bulkOperation: [id: "gid://shopify/BulkOperation/8", status: "COMPLETED"], records: [

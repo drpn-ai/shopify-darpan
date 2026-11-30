@@ -186,8 +186,10 @@ class ShopifySourceCatalogAndQueryBuilderTests {
         // DAR-BE-153 added transactions.id and transactions.parentTransaction.id: the ids HotWax keeps as OPP manualRefNum.
         // DAR-BE-251 added subtotalLineItemsQuantity: units ordered, a scalar (no line-item children).
         // DAR-BE-260 dropped email: Shopify protected customer data stays at Level 1 (no name, email, phone, address).
+        // DRP-172 added returnStatus: Shopify's order-level return state, a scalar, so an exchange held for its return
+        // (ON_HOLD + IN_PROGRESS) can be told from an order Shopify never fulfilled.
         assertEquals(legacyBulkSelection + (["sourceName", "requiresShipping", "transactions.kind", "transactions.status", "transactions.gateway",
-                "transactions.id", "transactions.parentTransaction.id", "subtotalLineItemsQuantity"] as Set),
+                "transactions.id", "transactions.parentTransaction.id", "subtotalLineItemsQuantity", "returnStatus"] as Set),
                 ((List<String>) result.selectedFieldPaths) as Set)
 
         String queryDocument = result.queryDocument as String
@@ -266,7 +268,9 @@ class ShopifySourceCatalogAndQueryBuilderTests {
         List<String> orderFieldPaths = ((List<Map>) orders.fields).collect { it.fieldPath as String }
         // sourceName left this list on purpose (DAR-BE-063): the ORDERS source now carries it for the
         // Shopify -> NetSuite billed run's POS / draft conclusions. Additive: nothing was dropped or renamed.
-        ["returnStatus", "lineItems.currentQuantity", "lineItems.unfulfilledQuantity"].each { String path ->
+        // returnStatus left it on purpose too (DRP-172): the ORDERS source carries the order-level scalar so a cause can tell
+        // an online exchange held for its return from an unfulfilled order. The line-item quantities stay line units' alone.
+        ["lineItems.currentQuantity", "lineItems.unfulfilledQuantity"].each { String path ->
             assertFalse(orderFieldPaths.contains(path), "${path} leaked into the ORDERS field catalog")
             assertFalse((orders.defaultBulkSelectedFieldPaths as List).contains(path),
                     "${path} leaked into the ORDERS bulk contract")

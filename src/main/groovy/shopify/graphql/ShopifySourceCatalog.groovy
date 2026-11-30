@@ -85,6 +85,10 @@ class ShopifySourceCatalog {
             // DAR-BE-251: units ordered (the sum of line quantities), a scalar, so no line-item children; compared
             // against HotWax's item rows (RAILS 2026-11-12: equal on 590 of 590 orders).
             "subtotalLineItemsQuantity",
+            // DRP-172: Shopify's order-level return state (NO_RETURN, RETURN_REQUESTED, IN_PROGRESS, RETURNED, ...), a scalar.
+            // An online exchange puts its new line on the ORIGINAL order and Shopify holds it (ON_HOLD) until the return
+            // arrives (IN_PROGRESS -> RETURNED), so a cause can tell that wait from an order Shopify never fulfilled.
+            "returnStatus",
         ],
         supportedFilters         : [
             updatedAtFrom : [queryName: "updated_at", comparator: ">=", type: "datetime", sortKey: "UPDATED_AT"],
@@ -120,6 +124,7 @@ class ShopifySourceCatalog {
             [fieldPath: "sourceName", label: "Order Source Name", type: "String", selectionPath: "sourceName"],
             [fieldPath: "requiresShipping", label: "Requires Shipping", type: "Boolean", selectionPath: "requiresShipping"],
             [fieldPath: "subtotalLineItemsQuantity", label: "Units Ordered", type: "Int", selectionPath: "subtotalLineItemsQuantity"],
+            [fieldPath: "returnStatus", label: "Return Status", type: "String", selectionPath: "returnStatus"],
             [fieldPath: "transactions.kind", label: "Transaction Kind", type: "String", selectionPath: "transactions.kind"],
             [fieldPath: "transactions.status", label: "Transaction Status", type: "String", selectionPath: "transactions.status"],
             [fieldPath: "transactions.gateway", label: "Transaction Gateway", type: "String", selectionPath: "transactions.gateway"],
