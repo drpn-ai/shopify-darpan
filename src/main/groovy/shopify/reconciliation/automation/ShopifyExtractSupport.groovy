@@ -1,5 +1,6 @@
 package shopify.reconciliation.automation
 
+import shopify.graphql.ShopifyProtectedFieldGuard
 import darpan.common.ValueSupport
 import darpan.facade.common.DataManagerSupport
 import darpan.facade.common.TenantAccessSupport
@@ -161,8 +162,32 @@ class ShopifyExtractSupport {
      * passed: extraction must keep working for configs saved with versions outside the catalog's
      * setup list. Throws when the query cannot be built.
      */
-    /** DAR-BE-156: legacy order ids one by-key bulk read searches ("(id:1 OR id:2 ...)"). */
+    /** DAR-BE-156: legacy order ids one by-key bulk read searches ("(id:1 OR id:2 ...)"), at most. */
     static final int LOOKUP_IDS_PER_BULK = 250
+
+    /**
+     * DAR-BE-440. The ids of a by-key read, in order, split into bulk reads whose search "(id:1 OR id:2 ...)" stays within
+     * ShopifyProtectedFieldGuard.MAX_SEARCH_LENGTH (and LOOKUP_IDS_PER_BULK ids). A fixed 250 made a ~5,250-character
+     * search of fourteen-digit ids, which the guard refuses before it is sent, so an audit's whole re-check failed
+     * (Gorjana RS_100016 from 2026-11-30).
+     */
+    static List<List<String>> lookupIdChunks(List<String> ids) {
+        List<List<String>> chunks = []
+        List<String> chunk = []
+        int length = 2   // the parentheses
+        (ids ?: []).each { String id ->
+            int term = "id:${id}".length()
+            if (chunk && (chunk.size() >= LOOKUP_IDS_PER_BULK || length + 4 + term > ShopifyProtectedFieldGuard.MAX_SEARCH_LENGTH)) {
+                chunks << chunk
+                chunk = []
+                length = 2
+            }
+            length += (chunk ? 4 : 0) + term   // " OR " between terms
+            chunk << id
+        }
+        if (chunk) chunks << chunk
+        return chunks
+    }
 
     static Map<String, Object> buildIdsBulkQuery(String sourceDefinitionId, String operationName, List<String> ids) {
         return ShopifyGraphqlQueryBuilder.buildBulkQuery([

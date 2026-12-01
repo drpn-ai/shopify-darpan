@@ -17,6 +17,7 @@ import shopify.graphql.ShopifyBulkOperationClient
 import java.nio.file.Files
 
 import static org.junit.jupiter.api.Assertions.assertEquals
+import static org.junit.jupiter.api.Assertions.assertNull
 import static org.junit.jupiter.api.Assertions.assertFalse
 import static org.junit.jupiter.api.Assertions.assertTrue
 import static shopify.reconciliation.ShopifyScriptCharacterizationSupport.assertMatchesGolden
@@ -307,10 +308,14 @@ class ShopifyExtractScriptCharacterizationTests {
                 lookupKeyField        : "id",
         ])
         assertEquals([], result.errors)
-        assertEquals(2, bulkCalls.size(), "251 ids read as one chunk of ${ShopifyExtractSupport.LOOKUP_IDS_PER_BULK} and one of 1")
+        // DAR-BE-440: a chunk holds as many fourteen-digit ids as fit the guard's 4,096-character search: 195, then 56.
+        assertEquals(2, bulkCalls.size(), "251 ids read as two chunks")
         bulkCalls.each { Map c -> assertFalse((c.queryDocument as String).contains("created_at"), "a read by key ignores the window") }
         assertTrue((bulkCalls[0].queryDocument as String).contains("(id:18959000000001 OR id:18959000000002 OR "))
-        assertTrue((bulkCalls[1].queryDocument as String).contains('query: "(id:18959000000251)"'))
+        assertTrue((bulkCalls[0].queryDocument as String).contains("OR id:18959000000195)"))
+        assertTrue((bulkCalls[1].queryDocument as String).contains('query: "(id:18959000000196 OR '))
+        assertTrue((bulkCalls[1].queryDocument as String).contains('OR id:18959000000251)"'))
+        bulkCalls.each { Map c -> assertNull(shopify.graphql.ShopifyProtectedFieldGuard.refusal(c.queryDocument as String), "each read is sent") }
         assertEquals(2, result.recordCount, "both chunks' orders are written")
         assertEquals(["18959000000001", "18959000000002"], records(result)*.id)
     }

@@ -77,7 +77,7 @@ String ordersSource = readLines ? ShopifySourceCatalog.SHOPIFY_ORDERS_WITH_LINES
 List<Map<String, Object>> builtBulkQueries = []
 try {
     builtBulkQueries = idKeys ?
-            idKeys.collate(ShopifyExtractSupport.LOOKUP_IDS_PER_BULK).collect { List<String> chunk ->
+            ShopifyExtractSupport.lookupIdChunks(idKeys).collect { List<String> chunk ->
                 ShopifyExtractSupport.buildIdsBulkQuery(ordersSource, "DarpanShopifyOrdersByIds", chunk)
             } :
             [ShopifyExtractSupport.buildOrdersWindowBulkQuery(ordersSource,
