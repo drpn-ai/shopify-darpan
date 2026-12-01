@@ -125,7 +125,7 @@ class ShopifyCompletedReturnsSupportTests {
     void anUnknownKindIsRefusedInWords() {
         Map result = ShopifyCompletedReturnsSupport.extract(CONFIG, "both", WINDOW_START, WINDOW_END, [:],
                 { Map cfg, String query, Map vars, Map opts -> fail("must not read Shopify") })
-        assertEquals(["completedReturns is 'refunded', 'exchanged' or 'orderRefunded', got: both"], result.errors)
+        assertEquals(["completedReturns is 'refunded', 'exchanged', 'exchangedEach' or 'orderRefunded', got: both"], result.errors)
     }
 
     // DAR-CLIENT-005. RAILS's returns app (Loop) closes the Shopify Return and refunds the ORDER, never linking the
@@ -259,5 +259,63 @@ class ShopifyCompletedReturnsSupportTests {
                 { Map cfg, String query, Map vars, Map opts -> [ok: false, errors: ["exceeds the single query max cost limit (1000)"]] })
         assertEquals([], result.records)
         assertEquals(["exceeds the single query max cost limit (1000)"], result.errors)
+    }
+
+    // ---- DAR-BE-441: exchangedEach, one row per completed exchange return, numbered as HotWax names its EXC- order ----
+
+    private static List exchangedEach(List orders) {
+        return (List) ShopifyCompletedReturnsSupport.extract(CONFIG, "exchangedEach", WINDOW_START, WINDOW_END, [:],
+                { Map cfg, String query, Map vars, Map opts -> page(orders, false) }).records
+    }
+
+    @Test
+    void exchangedEachWritesOneRowPerExchangeNumberedLikeTheExchangeOrder() {
+        // Dolls Kill #DK5140537 (2026-11): three exchanges, NetSuite SO EXC-DK5140537-1, -2 and -3.
+        List records = exchangedEach([order("7474843812097", "#DK5140537", [
+                ret("37724717313", "CLOSED", "2026-10-20T09:00:00Z", false, true),
+                ret("37656297729", "CLOSED", "2026-10-20T08:00:00Z", false, true),
+                ret("38162333953", "CLOSED", "2026-10-20T10:00:00Z", false, true)])])
+        assertEquals(["7474843812097"] * 3, records*.orderId)
+        assertEquals(["37656297729", "37724717313", "38162333953"], records*.returnId, "in exchange order, whatever Shopify's order")
+        assertEquals([1, 2, 3], records*.exchangeNumber)
+        assertEquals(["EXC-DK5140537-1", "EXC-DK5140537-2", "EXC-DK5140537-3"], records*.exchangeOrderName)
+        assertEquals(["37656297729", "37724717313", "38162333953"], records*.returnIds, "each row names its own return")
+        assertEquals([1, 1, 1], records*.returnCount)
+        assertEquals("2026-10-20T08:00:00Z", records[0].closedAt, "the row's own return's completion")
+    }
+
+    @Test
+    void anExchangeNotCompletedInTheWindowStillTakesItsNumber() {
+        // #DK5158114: its first exchange return is not completed (EXC-DK5158114-1), the second is (EXC-DK5158114-2).
+        List records = exchangedEach([order("7497567797505", "#DK5158114", [
+                ret("38046662913", "OPEN", null, false, true),
+                ret("38175375617", "CLOSED", "2026-10-20T12:00:00Z", false, true)])])
+        assertEquals([["38175375617", 2, "EXC-DK5158114-2"]], records.collect { [it.returnId, it.exchangeNumber, it.exchangeOrderName] })
+    }
+
+    @Test
+    void aCancelledDeclinedOrRefundOnlyReturnTakesNoNumber() {
+        List records = exchangedEach([order("9", "DK9", [
+                ret("100", "CANCELED", null, false, true),
+                ret("150", "DECLINED", null, false, true),
+                ret("180", "CLOSED", "2026-10-20T03:00:00Z", true, false),   // a refund, no exchange items
+                ret("200", "CLOSED", "2026-10-20T04:00:00Z", false, true)])])
+        assertEquals([["200", 1, "EXC-DK9-1"]], records.collect { [it.returnId, it.exchangeNumber, it.exchangeOrderName] })
+    }
+
+    @Test
+    void exchangesAreNumberedByTheirIdAsANumber() {
+        List records = exchangedEach([order("8", "#DK8", [
+                ret("10", "CLOSED", "2026-10-20T05:00:00Z", false, true),
+                ret("9", "CLOSED", "2026-10-20T06:00:00Z", false, true)])])
+        assertEquals([["9", 1], ["10", 2]], records.collect { [it.returnId, it.exchangeNumber] }, "9 before 10, not '10' before '9'")
+    }
+
+    @Test
+    void exchangedEachKeepsTheOrderFactsOnEveryRow() {
+        List records = exchangedEach([order("2", "#DK2", [ret("21", "CLOSED", "2026-10-20T11:00:00Z", false, true)]) +
+                [displayFinancialStatus: "PAID", createdAt: "2026-10-01T00:00:00Z"]])
+        assertEquals([["2", "DK2", "PAID", "2026-10-01T00:00:00Z"]], records.collect { [it.orderId, it.orderName, it.displayFinancialStatus, it.orderDate] })
+        assertTrue(records[0].containsKey("originalUnfulfilledQuantity"))
     }
 }

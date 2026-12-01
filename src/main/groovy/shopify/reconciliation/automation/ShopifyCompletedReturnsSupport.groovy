@@ -32,6 +32,10 @@ class ShopifyCompletedReturnsSupport {
 
     static final String REFUNDED = "refunded"
     static final String EXCHANGED = "exchanged"
+    /** DAR-BE-441: one row per completed exchange return, not per order, numbered as HotWax names its EXC- order. */
+    static final String EXCHANGED_EACH = "exchangedEach"
+    /** Return statuses that never become an exchange order, so they take no exchange number. */
+    private static final Set<String> NOT_EXCHANGES = ["CANCELED", "DECLINED"] as Set<String>
     static final String ORDER_REFUNDED = "orderRefunded"
     static final int ORDER_REFUNDS_PER_ORDER = 20
     static final int PAGE_SIZE = 50
@@ -74,9 +78,9 @@ class ShopifyCompletedReturnsSupport {
 
     static Map<String, Object> extract(Map authConfig, String completedReturns, long windowStartMillis, long windowEndMillis,
                                        Map options = [:], Closure executor = null) {
-        String kind = [REFUNDED, EXCHANGED, ORDER_REFUNDED].find { it.equalsIgnoreCase(normalize(completedReturns) ?: "") }
+        String kind = [REFUNDED, EXCHANGED, EXCHANGED_EACH, ORDER_REFUNDED].find { it.equalsIgnoreCase(normalize(completedReturns) ?: "") }
         if (!kind) {
-            return [records: [], errors: ["completedReturns is '${REFUNDED}', '${EXCHANGED}' or '${ORDER_REFUNDED}', got: ${completedReturns}".toString()],
+            return [records: [], errors: ["completedReturns is '${REFUNDED}', '${EXCHANGED}', '${EXCHANGED_EACH}' or '${ORDER_REFUNDED}', got: ${completedReturns}".toString()],
                     warnings: [], requestMetadata: [:]]
         }
         Closure exec = executor ?: { Map cfg, String document, Map variables, Map opts ->
@@ -115,6 +119,10 @@ class ShopifyCompletedReturnsSupport {
             }
             Map orders = (Map) (((Map) (result.data ?: [:])).get("orders") ?: [:])
             ((List) (orders.get("nodes") ?: [])).each { Object node ->
+                if (kind == EXCHANGED_EACH) {
+                    records.addAll(toExchangeRecords((Map) node, windowStartMillis, windowEndMillis, warnings))
+                    return
+                }
                 Map record = toRecord((Map) node, kind, windowStartMillis, windowEndMillis, warnings)
                 if (record) records.add(record)
             }
@@ -170,6 +178,36 @@ class ShopifyCompletedReturnsSupport {
                 returnCount                : matched.size(),
                 closedAt                   : matched.collect { normalize(it.get("closedAt")) }.max(),
                 originalUnfulfilledQuantity: originalUnfulfilledQuantity(order, returns, orderId, warnings)] as Map<String, Object>
+    }
+
+    /**
+     * DAR-BE-441. One row per exchange return completed in [start, end), so an order exchanged more than once is checked
+     * exchange by exchange (Dolls Kill RS_100007 keyed one row per order, and a second exchange's missing NetSuite order
+     * hid behind the first). Each row is the order's "exchanged" row with its own returnId, closedAt and exchangeNumber:
+     * the return's place among ALL the order's exchange returns (exchange items, not cancelled or declined), oldest
+     * (lowest id) first, so a first exchange not completed in the window still takes number 1. exchangeOrderName is the
+     * NetSuite exchange order HotWax names for it, EXC-<orderName>-<n> (5 of 5 traced on Dolls Kill, 2026-12-01).
+     */
+    static List<Map<String, Object>> toExchangeRecords(Map order, long windowStartMillis, long windowEndMillis, List<String> warnings) {
+        Map<String, Object> base = toRecord(order, EXCHANGED, windowStartMillis, windowEndMillis, warnings)
+        if (base == null) return []
+        List returns = (List) (((Map) (order.get("returns") ?: [:])).get("nodes") ?: [])
+        List<Map> exchanges = returns.findAll { Object raw ->
+            Map ret = (Map) raw
+            hasNode(ret.get("exchangeLineItems")) && !NOT_EXCHANGES.contains(normalize(ret.get("status"))) && bareId(ret.get("id"))
+        }.sort { Map ret -> new BigInteger(bareId(ret.get("id")).replaceAll(/\D/, "") ?: "0") } as List<Map>
+        return exchanges.withIndex().findAll { Map ret, int i ->
+            Long closedAt = millis(ret.get("closedAt"))
+            normalize(ret.get("status")) == CLOSED && closedAt != null && closedAt >= windowStartMillis && closedAt < windowEndMillis
+        }.collect { Map ret, int i ->
+            String returnId = bareId(ret.get("id"))
+            base + [returnId         : returnId,
+                    returnIds        : returnId,
+                    returnCount      : 1,
+                    closedAt         : normalize(ret.get("closedAt")),
+                    exchangeNumber   : i + 1,
+                    exchangeOrderName: "EXC-${base.orderName}-${i + 1}".toString()] as Map<String, Object>
+        }
     }
 
     /** Unfulfilled quantity on the order's lines, leaving out every line an exchange (of any return) added. */
