@@ -1,5 +1,6 @@
 package shopify.reconciliation.automation
 
+import shopify.graphql.ShopifyNestedPages
 import shopify.graphql.ShopifyGraphqlQueryBuilder
 import shopify.graphql.ShopifyGraphqlTransport
 import shopify.graphql.ShopifySourceCatalog
@@ -314,9 +315,8 @@ class ShopifyReturnRefsSupport {
         Map<String, Object> byIdVariables = (Map<String, Object>) byId.variables
         // Read the CLAMPED per-connection page sizes back off the BUILT query rather than off raw
         // options: the builder clamps refundsFirst/returnsFirst to the catalog's connectionMaxPageSize
-        // (100). An unclamped options.connectionPageSize (e.g. 200) would make the saturation
-        // heuristic in toRecords warn only at >=200 while Shopify itself truncates at 100 — detection
-        // would switch off exactly when truncation begins.
+        // (100). An unclamped options.connectionPageSize (e.g. 200) would make readWhole refill a list
+        // only at >=200 while Shopify itself stops at 100 — the refill would switch off exactly when it is needed.
         int refundsFirstEffective = normalizeInt(byIdVariables.get("refundsFirst"), DEFAULT_CONNECTION_PAGE_SIZE)
         int returnsFirstEffective = normalizeInt(byIdVariables.get("returnsFirst"), DEFAULT_CONNECTION_PAGE_SIZE)
         Map<String, Integer> lineFirsts = [
@@ -353,10 +353,16 @@ class ShopifyReturnRefsSupport {
                         if (index < idChunk.size()) unreadableOrderIds.add(idChunk[index])
                         return
                     }
+                    if (errors) return
+                    // DAR-BE-447 (5): the order's lists are read whole before it is judged, so it is judged on all of them.
+                    String unread = readWhole(exec, authConfig, options, (Map) rawNode, refundsFirstEffective,
+                            returnsFirstEffective, lineFirsts)
+                    if (unread) {
+                        errors.add(unread)
+                        return
+                    }
                     ordersProcessed++
-                    toRecords((Map) rawNode, refundsFirstEffective, returnsFirstEffective,
-                            netFloorMillis, windowEndMillis, warnings, lineFirsts,
-                            suppressionCounters).each { Map<String, Object> record ->
+                    toRecords((Map) rawNode, netFloorMillis, windowEndMillis, warnings, suppressionCounters).each { Map<String, Object> record ->
                         records.add(record)
                     }
                 }
@@ -840,10 +846,81 @@ class ShopifyReturnRefsSupport {
         }
     }
 
-    private static List<Map<String, Object>> toRecords(Map node, int refundsFirst, int returnsFirst,
-                                                        long floorMillis, long windowEndMillis,
-                                                        List<String> warnings, Map<String, Integer> lineFirsts = [:],
-                                                        Map<String, Integer> counters = [:]) {
+    private static final String REFUND_SELECTION =
+            "id createdAt refundLineItems(first: ${ShopifyNestedPages.PAGE_SIZE}) { pageInfo { hasNextPage endCursor } nodes { lineItem { id } } }"
+    private static final String RETURN_SELECTION = "id createdAt status refunds(first: 1) { nodes { id } }"
+    private static final String FULFILLMENT_SELECTION =
+            "id fulfillmentLineItems(first: ${ShopifyNestedPages.PAGE_SIZE}) { pageInfo { hasNextPage endCursor } nodes { quantity lineItem { id } } }"
+
+    /**
+     * DAR-BE-447 (5), Aditi 2026-12-02: "nothing should be left unchecked EVER". An order's refunds, returns, refund lines,
+     * fulfillments and fulfillment lines come one page inside the orders read; any that came back full is read whole for
+     * that order by its node id, in place, before the order is judged. Why it could not be, or null. It used to warn "the
+     * list may be truncated" and judge the first page (a missing refund read as a missing-in-Shopify difference; a missing
+     * shipped line made a cancellation check decline).
+     */
+    protected static String readWhole(Closure exec, Map authConfig, Map options, Map node, int refundsFirst, int returnsFirst,
+                                      Map<String, Integer> lineFirsts) {
+        Map transport = options ?: [:]
+        String orderGid = normalize(node.get("id"))
+        String orderId = bareId(node.get("legacyResourceId") ?: node.get("id"))
+        Closure<String> unread = { String what, Map answer ->
+            "Shopify did not give the rest of order ${orderId}'s ${what}, so its returns were not checked: ${((List) (answer.errors ?: ['no answer'])).join('; ')}".toString()
+        }
+
+        Object refunds = node.get("refunds")
+        if (refunds instanceof List && refundsFirst > 0 && ((List) refunds).size() >= refundsFirst) {
+            Map whole = ShopifyNestedPages.wholeList(exec, authConfig, transport, orderGid, "Order", "refunds", REFUND_SELECTION)
+            if (whole.ok != true) return unread("refunds", whole)
+            if (whole.full) return "Order ${orderId} has ${ShopifyNestedPages.SHOPIFY_MOST} refunds or more, the most Shopify gives in one list, so its returns were not checked.".toString()
+            node.put("refunds", whole.nodes)
+        }
+        int refundLinesFirst = normalizeInt(lineFirsts?.get("refundLineItems"), 0)
+        for (Object refund : (node.get("refunds") instanceof List ? (List) node.get("refunds") : [])) {
+            if (!(refund instanceof Map)) continue
+            Object lines = ((Map) refund).get("refundLineItems")
+            if (!ShopifyNestedPages.mayHaveMore(lines, refundLinesFirst)) continue
+            Map whole = ShopifyNestedPages.whole(exec, authConfig, transport, lines, normalize(((Map) refund).get("id")), "Refund",
+                    "refundLineItems", "lineItem { id }")
+            if (whole.ok != true) return unread("refund lines", whole)
+            ((Map) refund).put("refundLineItems", [nodes: whole.nodes])
+        }
+
+        Object returns = node.get("returns")
+        if (ShopifyNestedPages.mayHaveMore(returns, returnsFirst)) {
+            Map whole = ShopifyNestedPages.whole(exec, authConfig, transport, returns, orderGid, "Order", "returns", RETURN_SELECTION)
+            if (whole.ok != true) return unread("returns", whole)
+            node.put("returns", [nodes: whole.nodes])
+        }
+
+        Object fulfillments = node.get("fulfillments")
+        List fulfillmentList = fulfillments instanceof List ? (List) fulfillments : ShopifyNestedPages.nodesOf(fulfillments)
+        int fulfillmentsFirst = normalizeInt(lineFirsts?.get("fulfillments"), 0)
+        int fulfillmentLinesFirst = normalizeInt(lineFirsts?.get("fulfillmentLineItems"), 0)
+        boolean fulfillmentsFull = (fulfillmentsFirst > 0 && fulfillmentList.size() >= fulfillmentsFirst) ||
+                fulfillmentList.any { it instanceof Map && ShopifyNestedPages.mayHaveMore(((Map) it).get("fulfillmentLineItems"), fulfillmentLinesFirst) }
+        if (fulfillmentsFull) {
+            // The read selects no fulfillment id, so the order's fulfillments are asked for again with theirs.
+            Map whole = ShopifyNestedPages.wholeList(exec, authConfig, transport, orderGid, "Order", "fulfillments", FULFILLMENT_SELECTION)
+            if (whole.ok != true) return unread("fulfillments", whole)
+            if (whole.full) return "Order ${orderId} has ${ShopifyNestedPages.SHOPIFY_MOST} fulfillments or more, the most Shopify gives in one list, so its returns were not checked.".toString()
+            for (Object fulfillment : (List) whole.nodes) {
+                if (!(fulfillment instanceof Map)) continue
+                Object lines = ((Map) fulfillment).get("fulfillmentLineItems")
+                if (!ShopifyNestedPages.hasMore(lines)) continue
+                Map wholeLines = ShopifyNestedPages.whole(exec, authConfig, transport, lines, normalize(((Map) fulfillment).get("id")),
+                        "Fulfillment", "fulfillmentLineItems", "quantity lineItem { id }")
+                if (wholeLines.ok != true) return unread("fulfillment lines", wholeLines)
+                ((Map) fulfillment).put("fulfillmentLineItems", [nodes: wholeLines.nodes])
+            }
+            node.put("fulfillments", whole.nodes)
+        }
+        return null
+    }
+
+    /** node's lists are whole (readWhole) by the time it is judged here. */
+    private static List<Map<String, Object>> toRecords(Map node, long floorMillis, long windowEndMillis,
+                                                        List<String> warnings, Map<String, Integer> counters = [:]) {
         String orderId = bareId(node.get("legacyResourceId") ?: node.get("id"))
         // ORDER-LEVEL CANCELLATION (2026-08-20). Stamped onto EVERY event row, refund and return
         // alike, so the missing-in-OMS cancellation-refund suppression can read it off the diff row's
@@ -884,11 +961,9 @@ class ShopifyReturnRefsSupport {
         // Key ALWAYS written, null when Shopify reports nothing — same contract as orderCancelledAt
         // above, so a consumer can tell "extract predates the field" from "Shopify said nothing".
         String orderReturnStatus = normalize(node.get("returnStatus"))
-        Map fulfilledView = readFulfilledLineIds(node, lineFirsts, orderId, warnings)
-        Set<String> fulfilledLineIds = (Set<String>) fulfilledView.lineIds
-        boolean fulfilmentUnknown = fulfilledView.truncated as boolean
-        List<Map<String, Object>> refundEvents = collectEvents(node.get("refunds"), orderId, "refunds", refundsFirst, warnings)
-        List<Map<String, Object>> returnEvents = collectEvents(node.get("returns"), orderId, "returns", returnsFirst, warnings)
+        Set<String> fulfilledLineIds = readFulfilledLineIds(node)
+        List<Map<String, Object>> refundEvents = collectEvents(node.get("refunds"))
+        List<Map<String, Object>> returnEvents = collectEvents(node.get("returns"))
 
         List<Map<String, Object>> inWindowRefunds = inWindow(refundEvents, orderId, "refund", floorMillis, windowEndMillis, warnings)
         List<Map<String, Object>> inWindowReturns = inWindow(returnEvents, orderId, "return", floorMillis, windowEndMillis, warnings)
@@ -902,8 +977,7 @@ class ShopifyReturnRefsSupport {
                     createdAt              : refund.createdAt,
                     orderCancelledAt       : orderCancelledAt,
                     orderReturnStatus      : orderReturnStatus,
-                    refundLineEverFulfilled: refundLineEverFulfilled(refund.raw, fulfilledLineIds,
-                            fulfilmentUnknown, lineFirsts, orderId, warnings),
+                    refundLineEverFulfilled: refundLineEverFulfilled(refund.raw, fulfilledLineIds),
                     // DAR-BE-086: the refunded lines, so a refund OMS keyed by no shared id (an AfterShip
                     // warranty return) can still be paired by order + line in the verify stage.
                     (LINE_IDS_FIELD)       : refundLineIds(refund.raw),
@@ -942,23 +1016,13 @@ class ShopifyReturnRefsSupport {
     /**
      * Handles BOTH live shapes, which are asymmetric (probed 2026-08-13, API 2026-01):
      *   refunds -> a plain List of objects, no wrapper and NO pageInfo
-     *   returns -> a ReturnConnection: {nodes: [...], pageInfo: {...}} in the schema — but in
-     *              practice this repo's renderQueryDocument only ever emits `pageInfo` for the ROOT
-     *              orders connection, never for a nested one, so live traffic never actually carries
-     *              it on returns either. The edges/node branch and the pageInfo check below are kept
-     *              defensively (a schema or query-shape change degrades to a parsed set rather than
-     *              a silently empty one) but are never the ONLY truncation signal.
+     *   returns -> a ReturnConnection: {nodes: [...]} (or edges/node).
      *
-     * TRUNCATION is the real hazard here: an understated id set manufactures false
-     * missing-in-Shopify diffs, which is precisely what this extractor exists to prevent. Detection
-     * therefore applies the SATURATION heuristic (returned size >= requested first) to BOTH shapes —
-     * not just the plain list. It over-warns on an order holding exactly `first` items; that false
-     * positive is far cheaper than a silently truncated set.
-     *
-     * Returns every event this page reported (id + own createdAt, plus hasRefund — see below),
-     * UNFILTERED by window — truncation must be judged against everything Shopify actually returned,
-     * before any window trim. The caller (toRecords) applies the window filter afterward via
-     * inWindow().
+     * An understated id set manufactures false missing-in-Shopify diffs, which is precisely what this
+     * extractor exists to prevent, so both lists are read whole before this runs (readWhole,
+     * DAR-BE-447; it used to warn when a list came back as full as asked and judge the first page).
+     * Returns every event (id + own createdAt, plus hasRefund — see below), UNFILTERED by window; the
+     * caller (toRecords) applies the window filter afterward via inWindow().
      *
      * hasRefund (2026-08-18 narrowing; connection-shape fix same day): true only when the raw node
      * carries at least one entry under its `refunds` key — i.e. only ever true for a RETURN node
@@ -977,28 +1041,9 @@ class ShopifyReturnRefsSupport {
      * risks reproducing the original false-missing-in-Shopify bug; emitting an extra row on missing
      * evidence is, at worst, a redundant row a downstream compare can resolve.
      */
-    private static List<Map<String, Object>> collectEvents(Object rawConnection, String orderId, String label,
-                                                            int requestedFirst, List<String> warnings) {
+    private static List<Map<String, Object>> collectEvents(Object rawConnection) {
         if (rawConnection == null) return []
-        List rawNodes = []
-        boolean maybeTruncated = false
-        if (rawConnection instanceof List) {
-            rawNodes = (List) rawConnection
-            maybeTruncated = requestedFirst > 0 && rawNodes.size() >= requestedFirst
-        } else if (rawConnection instanceof Map) {
-            Map connection = (Map) rawConnection
-            if (connection.get("nodes") instanceof List) {
-                rawNodes = (List) connection.get("nodes")
-            } else if (connection.get("edges") instanceof List) {
-                rawNodes = ((List) connection.get("edges")).collect { ((Map) it)?.get("node") }
-            }
-            boolean pageInfoHasNextPage = ((Map) (connection.get("pageInfo") ?: [:])).get("hasNextPage") == true
-            boolean saturatedFirst = requestedFirst > 0 && rawNodes.size() >= requestedFirst
-            maybeTruncated = pageInfoHasNextPage || saturatedFirst
-        }
-        if (maybeTruncated) {
-            warnings.add("Order ${orderId} returned ${rawNodes.size()} ${label}, the maximum requested — the list may be truncated and diffs for it may be wrong.".toString())
-        }
+        List rawNodes = rawConnection instanceof List ? (List) rawConnection : ShopifyNestedPages.nodesOf(rawConnection)
         return rawNodes.findAll { it instanceof Map }.collect { Map rawNode ->
             [
                     id       : bareId(rawNode.get("id")),
@@ -1032,58 +1077,37 @@ class ShopifyReturnRefsSupport {
      * order.displayFulfillmentStatus is FULFILLED on every one of these orders, because the OTHER
      * lines shipped. Only per-line fulfillment history separates them.
      *
-     * TRUNCATION IS FATAL TO THE ANSWER, so it is reported rather than absorbed: a missed fulfillment
-     * page would make a shipped line look unshipped and wrongly suppress a real difference. When
-     * either connection saturates, the verdict becomes UNKNOWN (null) and the suppression declines to
-     * fire, which leaves the row reported — the safe direction.
+     * A missed fulfillment page would make a shipped line look unshipped and wrongly suppress a real
+     * difference, so the order's fulfillments are read whole first (readWhole, DAR-BE-447).
      */
-    protected static Map readFulfilledLineIds(Map node, Map<String, Integer> lineFirsts, String orderId,
-                                              List<String> warnings) {
+    protected static Set<String> readFulfilledLineIds(Map node) {
         Set<String> lineIds = new HashSet<String>()
         Object rawFulfilments = node?.get("fulfillments")
-        List fulfilments = (rawFulfilments instanceof List) ? (List) rawFulfilments
-                : (rawFulfilments instanceof Map ? nodesOf((Map) rawFulfilments) : [])
-        int fulfilmentsFirst = normalizeInt(lineFirsts?.get("fulfillments"), 0)
-        boolean truncated = fulfilmentsFirst > 0 && fulfilments.size() >= fulfilmentsFirst
-        int lineFirst = normalizeInt(lineFirsts?.get("fulfillmentLineItems"), 0)
+        List fulfilments = (rawFulfilments instanceof List) ? (List) rawFulfilments : ShopifyNestedPages.nodesOf(rawFulfilments)
         fulfilments.each { Object rawFulfilment ->
             if (!(rawFulfilment instanceof Map)) return
-            List lines = nodesOf((Map) ((Map) rawFulfilment).get("fulfillmentLineItems"))
-            if (lineFirst > 0 && lines.size() >= lineFirst) truncated = true
-            lines.each { Object rawLine ->
+            nodesOf((Map) ((Map) rawFulfilment).get("fulfillmentLineItems")).each { Object rawLine ->
                 if (!(rawLine instanceof Map)) return
                 String id = bareId(((Map) ((Map) rawLine).get("lineItem"))?.get("id"))
                 if (id) lineIds.add(id)
             }
         }
-        if (truncated) {
-            warnings.add("Order ${orderId} returned the maximum requested fulfillment rows — its shipped-line view may be truncated, so cancelled-item suppression is skipped for it.".toString())
-        }
-        return [lineIds: lineIds, truncated: truncated]
+        return lineIds
     }
 
     /**
      * TRUE when at least one line this refund touched was shipped, FALSE when none were (an item
-     * cancellation), and NULL when it cannot be known — an unreadable or saturated line list, or a
-     * truncated fulfillment view. Null must never be collapsed into false: that is the difference
+     * cancellation), and NULL when it cannot be known — the refund lists no readable line. Null must never be collapsed into false: that is the difference
      * between "this was cancelled" and "we could not tell", and only the first may suppress.
      */
-    protected static Boolean refundLineEverFulfilled(Object rawRefund, Set<String> fulfilledLineIds,
-                                                     boolean fulfilmentUnknown, Map<String, Integer> lineFirsts,
-                                                     String orderId, List<String> warnings) {
+    protected static Boolean refundLineEverFulfilled(Object rawRefund, Set<String> fulfilledLineIds) {
         if (!(rawRefund instanceof Map)) return null
         List lines = nodesOf((Map) ((Map) rawRefund).get("refundLineItems"))
         if (lines.isEmpty()) return null
-        int lineFirst = normalizeInt(lineFirsts?.get("refundLineItems"), 0)
-        if (lineFirst > 0 && lines.size() >= lineFirst) {
-            warnings.add("Order ${orderId} returned the maximum requested refund line items — cancelled-item suppression is skipped for that refund.".toString())
-            return null
-        }
         List<String> ids = lines.collect { Object rawLine ->
             rawLine instanceof Map ? bareId(((Map) ((Map) rawLine).get("lineItem"))?.get("id")) : null
         }.findAll { it } as List<String>
         if (ids.isEmpty()) return null
-        if (fulfilmentUnknown) return null
         return ids.any { fulfilledLineIds.contains(it) }
     }
 

@@ -571,75 +571,80 @@ class ShopifyReturnRefsSupportTests {
         assertEquals(["1", "2"] as Set, ((List) result.records).collect { ((Map) it).refundOrReturnId } as Set)
     }
 
-    @Test
-    void warnsWhenTheReturnsConnectionSaturatesItsFirstArgumentWithoutHandInjectedPageInfo() {
-        // I2: live traffic NEVER carries pageInfo on the nested returns connection (renderQueryDocument
-        // only emits pageInfo for the ROOT orders connection — verified against the live fixture, which
-        // has "returns": {"nodes": [...]} with no pageInfo key at all). Detection must therefore fire
-        // from the saturation heuristic alone; orderNode()'s returns shape below carries no pageInfo,
-        // by construction, so this cannot be passing by accident on hand-injected pageInfo.
-        List returnGids = ["gid://shopify/Return/1", "gid://shopify/Return/2"]
-        Closure executor = { Map cfg, String doc, Map vars, Map opts ->
-            return adapt(doc, [ok: true, data: [orders: [
-                    edges   : [[cursor: "c1", node: orderNode("444", [], returnGids)]],
-                    pageInfo: [hasNextPage: false, endCursor: "c1"],
-            ]]])
+    // DAR-BE-447 (5), Aditi 2026-12-02: "nothing should be left unchecked EVER". A full list (returned as many as asked, so
+    // there may be more) is read whole for that one order by its node id; the order is judged on every event, where it
+    // used to warn "may be truncated" and judge the first page.
+
+    /** Answers the refill queries (by node id) from answers, keyed by the field asked for; the rest as adapt does. */
+    private static Closure refilling(Map orderNodeValue, Map<String, Object> answers, List asked) {
+        return { Map cfg, String doc, Map vars, Map opts ->
+            if (doc.contains("DarpanNestedRest") || doc.contains("DarpanWholeList")) {
+                String field = answers.keySet().find { doc.contains("${it}(first") }
+                asked.add([field, vars.id, vars.after])
+                Object answer = answers.get(field)
+                return answer instanceof Closure ? ((Closure) answer).call(vars) : answer
+            }
+            return adapt(doc, [ok: true, data: [orders: [edges: [[cursor: "c1", node: orderNodeValue]],
+                                                          pageInfo: [hasNextPage: false, endCursor: "c1"]]]])
         }
+    }
+
+    @Test
+    void aFullReturnsListIsReadWholeForThatOrder() {
+        List asked = []
+        Map node = orderNode("444", [], ["gid://shopify/Return/1", "gid://shopify/Return/2"])
+        Closure executor = refilling(node, [returns: [ok: true, data: [node: [returns: [
+                pageInfo: [hasNextPage: false],
+                nodes   : (1..3).collect { [id: "gid://shopify/Return/${it}".toString(), status: "OPEN", createdAt: "2026-05-01T10:30:00Z"] }]]]]], asked)
 
         Map result = ShopifyReturnRefsSupport.extractReturnRefs(authConfig(),
                 "2026-05-01T00:00:00Z", "2026-05-02T00:00:00Z", [connectionPageSize: 2], executor)
 
-        List warnings = (List) result.warnings
-        assertTrue(warnings.any { it.toString().contains("444") && it.toString().contains("returns") },
-                "a saturated returns connection must warn even with no pageInfo present: ${warnings}")
+        assertEquals([], result.errors)
+        assertEquals([["returns", "gid://shopify/Order/444", null]], asked)
+        assertEquals(["1", "2", "3"] as Set, ((List) result.records).collect { ((Map) it).refundOrReturnId } as Set)
+        assertFalse(((List) result.warnings).any { it.toString().contains("truncated") }, result.warnings.toString())
     }
 
     @Test
-    void warnsWhenTheRefundsListSaturatesItsFirstArgument() {
-        // refunds is a PLAIN LIST (live-probed): it has NO pageInfo, so truncation at `first: N`
-        // is otherwise UNDETECTABLE and would silently understate an order's refund set — which
-        // manufactures false missing-in-Shopify diffs, the exact failure this extractor exists to
-        // avoid. The only available signal is saturation: returned size >= requested first.
-        // That over-warns on an order with exactly N refunds; a spurious warning is far cheaper
-        // than a silently truncated id set.
-        Closure executor = { Map cfg, String doc, Map vars, Map opts ->
-            return adapt(doc, [ok: true, data: [orders: [
-                    edges   : [[cursor: "c1", node: orderNode("555",
-                            ["gid://shopify/Refund/1", "gid://shopify/Refund/2"], [])]],
-                    pageInfo: [hasNextPage: false, endCursor: "c1"],
-            ]]])
-        }
+    void aFullRefundsListIsAskedAgainAtShopifysMost() {
+        // refunds is a plain list (no cursor): the whole list is asked for again at 250, the most Shopify gives in one.
+        List asked = []
+        Map node = orderNode("555", ["gid://shopify/Refund/1", "gid://shopify/Refund/2"], [])
+        Closure executor = refilling(node, [refunds: [ok: true, data: [node: [refunds:
+                (1..3).collect { [id: "gid://shopify/Refund/${it}".toString(), createdAt: "2026-05-01T11:00:00Z"] }]]]], asked)
 
         Map result = ShopifyReturnRefsSupport.extractReturnRefs(authConfig(),
                 "2026-05-01T00:00:00Z", "2026-05-02T00:00:00Z", [connectionPageSize: 2], executor)
 
-        List warnings = (List) result.warnings
-        assertTrue(warnings.any { it.toString().contains("555") && it.toString().contains("refunds") },
-                "a saturated refunds list must name the order and the field: ${warnings}")
+        assertEquals([], result.errors)
+        assertEquals([["refunds", "gid://shopify/Order/555", null]], asked)
+        assertEquals(["1", "2", "3"] as Set, ((List) result.records).collect { ((Map) it).refundOrReturnId } as Set)
     }
 
     @Test
-    void saturationThresholdRespectsTheConnectionMaxPageSizeClamp() {
-        // I4: ShopifyGraphqlQueryBuilder clamps refundsFirst/returnsFirst to the catalog's
-        // connectionMaxPageSize (100) regardless of a wider requested connectionPageSize. If
-        // detection read the RAW option (200 here) instead of the value the query actually used, it
-        // would only warn at >=200 while Shopify itself truncates at 100 — switching off exactly
-        // when truncation begins. 100 returned items must trip the warning even though 200 was asked
-        // for.
-        List returnGids = (1..100).collect { "gid://shopify/Return/${it}".toString() }
-        Closure executor = { Map cfg, String doc, Map vars, Map opts ->
-            return adapt(doc, [ok: true, data: [orders: [
-                    edges   : [[cursor: "c1", node: orderNode("666", [], returnGids)]],
-                    pageInfo: [hasNextPage: false, endCursor: "c1"],
-            ]]])
-        }
+    void anOrderWithMoreRefundsThanShopifyGivesInOneListFailsTheReadInWords() {
+        Map node = orderNode("556", ["gid://shopify/Refund/1", "gid://shopify/Refund/2"], [])
+        Closure executor = refilling(node, [refunds: [ok: true, data: [node: [refunds:
+                (1..250).collect { [id: "gid://shopify/Refund/${it}".toString(), createdAt: "2026-05-01T11:00:00Z"] }]]]], [])
+
+        Map result = ShopifyReturnRefsSupport.extractReturnRefs(authConfig(),
+                "2026-05-01T00:00:00Z", "2026-05-02T00:00:00Z", [connectionPageSize: 2], executor)
+
+        assertEquals([], result.records)
+        assertEquals(["Order 556 has 250 refunds or more, the most Shopify gives in one list, so its returns were not checked."], result.errors)
+    }
+
+    @Test
+    void aListThatCannotBeReadWholeFailsTheRead() {
+        Map node = orderNode("666", [], (1..100).collect { "gid://shopify/Return/${it}".toString() })
+        Closure executor = refilling(node, [returns: [ok: false, errors: ["throttled"]]], [])
 
         Map result = ShopifyReturnRefsSupport.extractReturnRefs(authConfig(),
                 "2026-05-01T00:00:00Z", "2026-05-02T00:00:00Z", [connectionPageSize: 200], executor)
 
-        List warnings = (List) result.warnings
-        assertTrue(warnings.any { it.toString().contains("666") && it.toString().contains("returns") },
-                "the clamped 100 must trip saturation detection even though 200 was requested: ${warnings}")
+        assertEquals([], result.records)
+        assertEquals(["Shopify did not give the rest of order 666's returns, so its returns were not checked: throttled"], result.errors)
     }
 
     @Test
@@ -1154,17 +1159,25 @@ class ShopifyReturnRefsSupportTests {
     }
 
     @Test
-    void aSaturatedFulfilmentListYieldsUnknownRatherThanUnfulfilled() {
-        // Truncation is fatal to this answer: a missed fulfillment page makes a shipped line look
-        // unshipped, which would suppress a real difference. Unknown must not collapse into false.
-        List many = (1..2).collect { "l${it}".toString() }
-        Map node = orderWithFulfilment("703", "5003", many)
-        Map result = extractOne(node, [connectionPageSize: 2])
+    void aFullFulfilmentListIsReadWholeSoAShippedLineOnALaterPageCounts() {
+        // A missed fulfillment page would make a shipped line look unshipped. The order's fulfillments are asked for again
+        // at Shopify's most, and a fulfillment whose lines have more is read to the end by its own id.
+        List asked = []
+        Map node = orderWithFulfilment("703", "5003", ["l1", "l2"])
+        Closure executor = refilling(node, [
+                fulfillments        : [ok: true, data: [node: [fulfillments: [[id: "gid://shopify/Fulfillment/9",
+                        fulfillmentLineItems: [pageInfo: [hasNextPage: true, endCursor: "f1"],
+                                               nodes   : [[quantity: 1, lineItem: [id: "gid://shopify/LineItem/l1"]]]]]]]]],
+                fulfillmentLineItems: [ok: true, data: [node: [fulfillmentLineItems: [pageInfo: [hasNextPage: false],
+                        nodes: [[quantity: 1, lineItem: [id: "gid://shopify/LineItem/5003"]]]]]]],
+        ], asked)
+        Map result = ShopifyReturnRefsSupport.extractReturnRefs(authConfig(), "2026-05-01T00:00:00Z",
+                "2026-05-02T00:00:00Z", [connectionPageSize: 2], executor)
 
+        assertEquals([], result.errors)
+        assertEquals([["fulfillments", "gid://shopify/Order/9100", null], ["fulfillmentLineItems", "gid://shopify/Fulfillment/9", "f1"]], asked)
         Map record = (Map) ((List) result.records).find { ((Map) it).refundOrReturnId == "703" }
-        assertNull(record.refundLineEverFulfilled)
-        assertTrue(((List) result.warnings).any { (it as String).contains("truncated") },
-                "a saturated fulfillment list must say so: ${result.warnings}")
+        assertEquals(Boolean.TRUE, record.refundLineEverFulfilled)
     }
 
     @Test
