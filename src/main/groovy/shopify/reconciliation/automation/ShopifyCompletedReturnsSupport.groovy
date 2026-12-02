@@ -1,6 +1,7 @@
 package shopify.reconciliation.automation
 
 import shopify.graphql.ShopifyGraphqlTransport
+import shopify.graphql.ShopifyNestedPages
 
 import java.time.Instant
 
@@ -42,7 +43,6 @@ class ShopifyCompletedReturnsSupport {
     static final int RETURNS_PER_ORDER = 20
     static final int LINES_PER_ORDER = 100
     static final int EXCHANGE_ITEMS_PER_RETURN = 20
-    static final int MAX_PAGES = 400
     private static final String CLOSED = "CLOSED"
 
     private static final String QUERY = '''query DarpanShopifyCompletedReturns($first: Int!, $after: String, $query: String, $returnsFirst: Int!, $linesFirst: Int!, $exchangeItemsFirst: Int!) {
@@ -56,14 +56,15 @@ class ShopifyCompletedReturnsSupport {
       displayFulfillmentStatus
       totalPriceSet { shopMoney { amount currencyCode } }
       totalRefundedSet { shopMoney { amount currencyCode } }
-      lineItems(first: $linesFirst) { nodes { id unfulfilledQuantity } }
+      lineItems(first: $linesFirst) { pageInfo { hasNextPage endCursor } nodes { id unfulfilledQuantity } }
       returns(first: $returnsFirst) {
+        pageInfo { hasNextPage endCursor }
         nodes {
           id
           status
           closedAt
           refunds(first: 1) { nodes { id } }
-          exchangeLineItems(first: $exchangeItemsFirst) { nodes { id lineItems { id } } }
+          exchangeLineItems(first: $exchangeItemsFirst) { pageInfo { hasNextPage endCursor } nodes { id lineItems { id } } }
         }
       }
     }
@@ -92,16 +93,13 @@ class ShopifyCompletedReturnsSupport {
 
         List<Map<String, Object>> records = []
         List<String> warnings = []
+        Map<String, Integer> nested = [calls: 0]
+        Set<String> cursors = new HashSet<String>()
         String after = null
         int pages = 0
         int pageSize = PAGE_SIZE
         while (true) {
-            // DAR-OPS-029 S42a: a read too big to finish fails in words; a partial set must never pass as the whole.
-            if (pages++ >= MAX_PAGES) {
-                return [records: [], warnings: warnings, requestMetadata: [:],
-                        errors : [("Stopped after ${MAX_PAGES} pages of orders (${pageSize} a page) without reading every " +
-                                "order updated since the window start, so completed returns were not checked. Read a shorter window.").toString()]]
-            }
+            pages++
             Map variables = [first: pageSize, after: after, query: search, returnsFirst: RETURNS_PER_ORDER,
                              linesFirst: LINES_PER_ORDER, exchangeItemsFirst: EXCHANGE_ITEMS_PER_RETURN]
             if (kind == ORDER_REFUNDED) variables.orderRefundsFirst = ORDER_REFUNDS_PER_ORDER
@@ -118,6 +116,10 @@ class ShopifyCompletedReturnsSupport {
                         errors : ((result?.errors ?: ["Shopify completed-returns read failed."]) as List).collect { it.toString() }]
             }
             Map orders = (Map) (((Map) (result.data ?: [:])).get("orders") ?: [:])
+            for (Object node : (List) (orders.get("nodes") ?: [])) {
+                String unread = readWhole(exec, authConfig, transportOptions, (Map) node, kind, nested)
+                if (unread) return [records: [], warnings: warnings, requestMetadata: [:], errors: [unread]]
+            }
             ((List) (orders.get("nodes") ?: [])).each { Object node ->
                 if (kind == EXCHANGED_EACH) {
                     records.addAll(toExchangeRecords((Map) node, windowStartMillis, windowEndMillis, warnings))
@@ -127,12 +129,72 @@ class ShopifyCompletedReturnsSupport {
                 if (record) records.add(record)
             }
             Map pageInfo = (Map) (orders.get("pageInfo") ?: [:])
-            after = pageInfo.get("hasNextPage") == true ? normalize(pageInfo.get("endCursor")) : null
-            if (!after) break
+            if (pageInfo.get("hasNextPage") != true) break
+            // DAR-BE-447 (5): every page is read; a cursor that does not move fails the read, never a quiet stop.
+            String next = normalize(pageInfo.get("endCursor"))
+            if (!next || !cursors.add(next)) {
+                return [records: [], warnings: warnings, requestMetadata: [:],
+                        errors : ["Shopify said there are more orders but gave no new cursor, so completed returns were not checked."]]
+            }
+            after = next
         }
         return [records: records, errors: [], warnings: warnings,
-                requestMetadata: [completedReturns: kind, ordersPages: pages, ordersPageSize: pageSize, search: search]]
+                requestMetadata: [completedReturns: kind, ordersPages: pages, ordersPageSize: pageSize, search: search,
+                                  nestedCalls: nested.calls]]
     }
+
+    /** Shopify's most a plain list (Order.refunds, which has no cursor) gives in one ask. */
+    static final int SHOPIFY_MOST = 250
+
+    /**
+     * DAR-BE-447 (5): fills the order's lines, returns and each return's exchange items to the end, and its refunds to
+     * Shopify's most, in place; null when the order is whole, else why it could not be read whole (the read then fails).
+     */
+    private static String readWhole(Closure exec, Map authConfig, Map transportOptions, Map order, String kind, Map<String, Integer> nested) {
+        String orderId = normalize(order?.get("legacyResourceId"))
+        if (!orderId) return null
+        String orderGid = "gid://shopify/Order/${orderId}".toString()
+        String returnSelection = "id status closedAt ${kind == ORDER_REFUNDED ? 'createdAt ' : ''}refunds(first: 1) { nodes { id } } " +
+                "exchangeLineItems(first: ${EXCHANGE_ITEMS_PER_RETURN}) { pageInfo { hasNextPage endCursor } nodes { id lineItems { id } } }"
+        Closure<String> fill = { Map owner, String ownerGid, String typeName, String field, String selection, String what ->
+            Object connection = owner.get(field)
+            if (!ShopifyNestedPages.hasMore(connection)) return null
+            Map more = ShopifyNestedPages.rest(exec, authConfig, transportOptions, ownerGid, typeName, field, selection,
+                    ShopifyNestedPages.endCursor(connection))
+            nested.calls += ((more.calls ?: 0) as int)
+            if (more.ok != true) {
+                return "Shopify did not give the rest of order ${orderId}'s ${what}, so completed returns were not checked: ${((List) more.errors).join('; ')}".toString()
+            }
+            ((List) ((Map) connection).get("nodes")).addAll((List) more.nodes)
+            ((Map) connection).put("pageInfo", [hasNextPage: false])
+            return null
+        }
+        String why = fill(order, orderGid, "Order", "lineItems", "id unfulfilledQuantity", "lines") ?:
+                fill(order, orderGid, "Order", "returns", returnSelection, "returns")
+        if (why) return why
+        for (Object ret : (List) (((Map) (order.get("returns") ?: [:])).get("nodes") ?: [])) {
+            String returnGid = normalize(((Map) ret).get("id"))
+            why = returnGid ? fill((Map) ret, returnGid, "Return", "exchangeLineItems", "id lineItems { id }", "exchange items") : null
+            if (why) return why
+        }
+        if (kind == ORDER_REFUNDED && ((List) (order.get("refunds") ?: [])).size() >= ORDER_REFUNDS_PER_ORDER) {
+            nested.calls += 1
+            Map answer = (Map) exec(authConfig, ORDER_REFUNDS_QUERY, [id: orderGid, first: SHOPIFY_MOST], transportOptions)
+            Object refunds = answer?.ok == true ? ((Map) (((Map) (answer.data ?: [:])).get("node") ?: [:])).get("refunds") : null
+            if (!(refunds instanceof List)) {
+                return "Shopify did not give order ${orderId}'s refunds, so completed returns were not checked: ${((answer?.errors ?: ['no answer']) as List).join('; ')}".toString()
+            }
+            if (((List) refunds).size() >= SHOPIFY_MOST) {
+                return "Order ${orderId} has ${SHOPIFY_MOST} refunds or more, the most Shopify gives in one list, so completed returns were not checked.".toString()
+            }
+            order.put("refunds", refunds)
+        }
+        return null
+    }
+
+    private static final String ORDER_REFUNDS_QUERY = '''query DarpanOrderRefunds($id: ID!, $first: Int!) {
+  node(id: $id) { ... on Order { refunds(first: $first) { createdAt } } }
+}'''
 
     /** Shopify's single-query cost refusal: "Query cost is N, which exceeds the single query max cost limit (M)." */
     private static boolean overCostLimit(Map result) {
@@ -145,14 +207,6 @@ class ShopifyCompletedReturnsSupport {
         String orderId = normalize(order?.get("legacyResourceId"))
         if (!orderId) return null
         List returns = (List) (((Map) (order.get("returns") ?: [:])).get("nodes") ?: [])
-        if (returns.size() >= RETURNS_PER_ORDER) {
-            warnings.add("Order ${orderId} has ${returns.size()} returns, the most read; later ones are not checked.".toString())
-        }
-        // DAR-OPS-029 S42a (OC127): the order-level refunds list is read to a cap too; past it a later refund is unseen.
-        if (kind == ORDER_REFUNDED && ((List) (order.get("refunds") ?: [])).size() >= ORDER_REFUNDS_PER_ORDER) {
-            warnings.add(("Order ${orderId} has ${ORDER_REFUNDS_PER_ORDER} refunds, the most read; a return refunded " +
-                    "after those is not seen as refunded.").toString())
-        }
         List<Map> matched = returns.findAll { Object raw ->
             Map ret = (Map) raw
             Long closedAt = millis(ret.get("closedAt"))
@@ -215,15 +269,9 @@ class ShopifyCompletedReturnsSupport {
         Set<String> exchangeLineIds = [] as Set
         returns.each { Object ret ->
             List items = (List) (((Map) (((Map) ret).get("exchangeLineItems") ?: [:])).get("nodes") ?: [])
-            if (items.size() >= EXCHANGE_ITEMS_PER_RETURN) {
-                warnings.add("Order ${orderId} has a return with ${items.size()} exchange items, the most read.".toString())
-            }
             items.each { Object item -> ((List) (((Map) item).get("lineItems") ?: [])).each { exchangeLineIds.add(normalize(((Map) it).get("id"))) } }
         }
         List lines = (List) (((Map) (order.get("lineItems") ?: [:])).get("nodes") ?: [])
-        if (lines.size() >= LINES_PER_ORDER) {
-            warnings.add("Order ${orderId} has ${lines.size()} lines, the most read; its unfulfilled quantity may be short.".toString())
-        }
         return (int) lines.findAll { !exchangeLineIds.contains(normalize(((Map) it).get("id"))) }
                 .sum(0) { Object line -> (((Map) line).get("unfulfilledQuantity") ?: 0) as int }
     }

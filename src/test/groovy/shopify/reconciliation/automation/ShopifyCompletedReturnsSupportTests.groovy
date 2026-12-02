@@ -82,35 +82,23 @@ class ShopifyCompletedReturnsSupportTests {
         assertEquals(["1", "6"], ((List) result.records)*.orderId)
     }
 
-    /** DAR-OPS-029 S42a (I4). A read too big to finish fails in words; it never passes a partial set as the whole. */
-    /** OC127: an order whose refunds list is full says so; the other per-order caps already did. */
     @Test
-    void anOrderAtTheRefundsCapIsNamedNotSilentlyTruncated() {
-        Map full = order("8", "#DK8", [ret("81", "CLOSED", "2026-10-20T10:00:00Z", false, false)]) +
-                [refunds: (1..ShopifyCompletedReturnsSupport.ORDER_REFUNDS_PER_ORDER).collect { [createdAt: "2026-09-01T00:00:00Z"] }]
-        List<String> warnings = []
-        ShopifyCompletedReturnsSupport.toRecord(full, ShopifyCompletedReturnsSupport.ORDER_REFUNDED, WINDOW_START, WINDOW_END, warnings)
-        assertEquals(1, warnings.count { it.contains("Order 8 has ${ShopifyCompletedReturnsSupport.ORDER_REFUNDS_PER_ORDER} refunds") }, warnings.toString())
-
-        List<String> short1 = []
-        ShopifyCompletedReturnsSupport.toRecord(full + [refunds: [[createdAt: "2026-09-01T00:00:00Z"]]],
-                ShopifyCompletedReturnsSupport.ORDER_REFUNDED, WINDOW_START, WINDOW_END, short1)
-        assertEquals([], short1.findAll { it.contains("refunds") })
-        // Only the kind that reads the order's refunds warns about them.
-        List<String> otherKind = []
-        ShopifyCompletedReturnsSupport.toRecord(full, "refunded", WINDOW_START, WINDOW_END, otherKind)
-        assertEquals([], otherKind.findAll { it.contains("refunds") })
+    void readsEveryPageHoweverManyThereAre() {
+        // DAR-BE-447 (5): no page cap; 450 pages used to stop at 400 and check nothing.
+        int calls = 0
+        Map result = ShopifyCompletedReturnsSupport.extract(CONFIG, "refunded", WINDOW_START, WINDOW_END, [:],
+                { Map cfg, String query, Map vars, Map opts -> calls++; page([ORDERS[0]], calls < 450, "c${calls}".toString()) })
+        assertEquals(450, calls)
+        assertEquals([], result.errors)
+        assertEquals(450, ((List) result.records).size())
     }
 
     @Test
-    void aReadThatHitsThePageCapFailsInsteadOfPassingPartial() {
-        int calls = 0
+    void aCursorThatDoesNotMoveFailsTheReadInsteadOfStoppingQuietly() {
         Map result = ShopifyCompletedReturnsSupport.extract(CONFIG, "refunded", WINDOW_START, WINDOW_END, [:],
-                { Map cfg, String query, Map vars, Map opts -> calls++; page([ORDERS[0]], true, "c${calls}".toString()) })
-        assertEquals(ShopifyCompletedReturnsSupport.MAX_PAGES, calls)
+                { Map cfg, String query, Map vars, Map opts -> page([ORDERS[0]], true, "same") })
         assertEquals([], result.records, "a partial read handed on records")
-        assertTrue(((List) result.errors).any { it.toString().contains("${ShopifyCompletedReturnsSupport.MAX_PAGES} pages") },
-                "expected an error naming the page cap, got errors ${result.errors}, warnings ${result.warnings}")
+        assertEquals(["Shopify said there are more orders but gave no new cursor, so completed returns were not checked."], result.errors)
     }
 
     @Test
@@ -210,7 +198,8 @@ class ShopifyCompletedReturnsSupportTests {
     }
 
     @Test
-    void anOrderAtTheReturnsLimitIsWarnedAbout() {
+    void anOrderWithAFullPageOfReturnsIsJudgedOnAllOfThemWithoutAWarning() {
+        // DAR-BE-447 (5): a full page is not a limit any more (the rest is read before toRecord sees the order).
         List returns = (1..ShopifyCompletedReturnsSupport.RETURNS_PER_ORDER).collect {
             ret("x${it}", "CLOSED", "2026-10-20T03:00:00Z", true, false)
         }
@@ -218,8 +207,7 @@ class ShopifyCompletedReturnsSupportTests {
         Map record = ShopifyCompletedReturnsSupport.toRecord(order("7", "#DK7", returns), "refunded",
                 WINDOW_START, WINDOW_END, warnings)
         assertEquals(ShopifyCompletedReturnsSupport.RETURNS_PER_ORDER, record.returnCount)
-        assertEquals(1, warnings.size())
-        assertTrue(warnings[0].contains("Order 7"), warnings[0])
+        assertEquals([], warnings)
     }
 
     @Test
@@ -318,4 +306,74 @@ class ShopifyCompletedReturnsSupportTests {
         assertEquals([["2", "DK2", "PAID", "2026-10-01T00:00:00Z"]], records.collect { [it.orderId, it.orderName, it.displayFinancialStatus, it.orderDate] })
         assertTrue(records[0].containsKey("originalUnfulfilledQuantity"))
     }
+
+    // DAR-BE-447 (5), Aditi 2026-12-02: "nothing should be left unchecked EVER". An order's own lists are read to the end:
+    // a list that says it has more is asked for the rest of that one list, by cursor, for that order alone.
+
+    private static Map rest(String field, List nodes, boolean hasNext = false, String cursor = null) {
+        [ok: true, data: [node: [(field): [nodes: nodes, pageInfo: [hasNextPage: hasNext, endCursor: cursor]]]]]
+    }
+
+    @Test
+    void anOrderWithMoreReturnsThanOnePageHoldsReadsTheRest() {
+        Map first = order("7", "#DK7", [ret("71", "OPEN", null, true, false)])
+        ((Map) first.returns).pageInfo = [hasNextPage: true, endCursor: "r1"]
+        List asked = []
+        Map result = ShopifyCompletedReturnsSupport.extract(CONFIG, "refunded", WINDOW_START, WINDOW_END, [:],
+                { Map cfg, String query, Map vars, Map opts ->
+                    if (!query.contains("DarpanNestedRest")) return page([first], false)
+                    asked.add([vars.id, vars.after])
+                    vars.after == "r1" ? rest("returns", [ret("72", "CLOSED", "2026-10-20T10:00:00Z", true, false)], true, "r2") :
+                            rest("returns", [ret("73", "CLOSED", "2026-10-20T11:00:00Z", true, false)])
+                })
+        assertEquals([], result.errors)
+        assertEquals([["gid://shopify/Order/7", "r1"], ["gid://shopify/Order/7", "r2"]], asked)
+        assertEquals(["72,73"], ((List) result.records)*.returnIds)
+        assertFalse(((List) result.warnings).any { it.toString().contains("most read") }, "${result.warnings}")
+    }
+
+    @Test
+    void aReturnWithMoreExchangeItemsThanOnePageHoldsReadsTheRest() {
+        Map r = ret("81", "CLOSED", "2026-10-20T10:00:00Z", false, false)
+        r.exchangeLineItems = [nodes: [], pageInfo: [hasNextPage: true, endCursor: "e1"]]
+        List asked = []
+        Map result = ShopifyCompletedReturnsSupport.extract(CONFIG, "exchanged", WINDOW_START, WINDOW_END, [:],
+                { Map cfg, String query, Map vars, Map opts ->
+                    if (!query.contains("DarpanNestedRest")) return page([order("8", "#DK8", [r])], false)
+                    asked.add([vars.id, vars.after])
+                    rest("exchangeLineItems", [[id: "gid://shopify/ExchangeLineItem/1", lineItems: []]])
+                })
+        assertEquals([["gid://shopify/Return/81", "e1"]], asked)
+        assertEquals(["8"], ((List) result.records)*.orderId)
+    }
+
+    @Test
+    void anOrderWithMoreRefundsThanAskedIsAskedAgainAtShopifysMost() {
+        Map o = order("9", "#DK9", [[id: "gid://shopify/Return/91", status: "CLOSED", closedAt: "2026-10-20T10:00:00Z",
+                                     createdAt: "2026-10-19T00:00:00Z", refunds: [nodes: []], exchangeLineItems: [nodes: []]]])
+        o.refunds = (1..ShopifyCompletedReturnsSupport.ORDER_REFUNDS_PER_ORDER).collect { [createdAt: "2026-10-01T00:00:00Z"] }
+        List asked = []
+        Map result = ShopifyCompletedReturnsSupport.extract(CONFIG, "orderRefunded", WINDOW_START, WINDOW_END, [:],
+                { Map cfg, String query, Map vars, Map opts ->
+                    if (!query.contains("DarpanOrderRefunds")) return page([o], false)
+                    asked.add(vars)
+                    [ok: true, data: [node: [refunds: ((List) o.refunds) + [[createdAt: "2026-10-20T09:00:00Z"]]]]]
+                })
+        assertEquals([[id: "gid://shopify/Order/9", first: 250]], asked)
+        assertEquals(["9"], ((List) result.records)*.orderId, "the 21st refund, after the return was made, is read")
+        assertFalse(((List) result.warnings).any { it.toString().contains("most read") }, "${result.warnings}")
+    }
+
+    @Test
+    void aListThatCannotBeReadToTheEndFailsTheReadInWords() {
+        Map first = order("7", "#DK7", [ret("71", "CLOSED", "2026-10-20T10:00:00Z", true, false)])
+        ((Map) first.returns).pageInfo = [hasNextPage: true, endCursor: "r1"]
+        Map result = ShopifyCompletedReturnsSupport.extract(CONFIG, "refunded", WINDOW_START, WINDOW_END, [:],
+                { Map cfg, String query, Map vars, Map opts ->
+                    query.contains("DarpanNestedRest") ? [ok: false, errors: ["throttled"]] : page([first], false)
+                })
+        assertEquals([], result.records)
+        assertEquals(["Shopify did not give the rest of order 7's returns, so completed returns were not checked: throttled"], result.errors)
+    }
 }
+

@@ -1,6 +1,7 @@
 package shopify.reconciliation.lookup
 
 
+import shopify.graphql.ShopifyNestedPages
 import java.time.Instant
 
 /**
@@ -25,6 +26,7 @@ class ShopifyExchangeSweepSupport {
         legacyResourceId
         name
         returns(first: 10) {
+          pageInfo { hasNextPage endCursor }
           nodes {
             id
             name
@@ -38,6 +40,8 @@ class ShopifyExchangeSweepSupport {
     pageInfo { hasNextPage endCursor }
   }
 }'''
+
+    private static final String RETURN_SELECTION = "id name status createdAt exchangeLineItems(first: 1) { nodes { id } }"
 
     static Map<String, Object> sweepExchanges(Map authConfig, long windowStartMillis, long windowEndMillis,
                                               Map options = [:], Closure executor = null) {
@@ -61,6 +65,17 @@ class ShopifyExchangeSweepSupport {
             for (Object rawEdge : edges) {
                 if (!(rawEdge instanceof Map)) continue
                 Map node = (Map) (((Map) rawEdge).get('node') ?: [:])
+                // DAR-BE-447 (5): an order's own returns are read to the end, so a repeat exchange is never past a page.
+                Object returns = node.get('returns')
+                if (ShopifyNestedPages.hasMore(returns)) {
+                    Map more = ShopifyNestedPages.rest(exec, authConfig, transportOptions, node.get('id')?.toString(), "Order", "returns",
+                            RETURN_SELECTION, ShopifyNestedPages.endCursor(returns))
+                    if (more.ok != true) {
+                        return [ok: false, exchanges: [], truncated: false,
+                                errors: ["Shopify exchange sweep stopped: Shopify did not give the rest of order ${node.get('legacyResourceId')}'s returns: ${((List) more.errors).join('; ')}".toString()]]
+                    }
+                    ((List) ((Map) returns).get('nodes')).addAll((List) more.nodes)
+                }
                 Map inWindowExchange = firstInWindowExchangeReturn(node, windowStartMillis, windowEndMillis)
                 if (inWindowExchange == null) continue
                 String legacyId = node.get('legacyResourceId')?.toString()

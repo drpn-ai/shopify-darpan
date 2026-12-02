@@ -150,4 +150,35 @@ class ShopifyExchangeSweepSupportTests {
         assertEquals("111", exchanges[0].externalId)
         assertEquals(3, exchanges[0].exchangeReturnCount)
     }
+
+    @Test
+    void anOrderWithMoreReturnsThanOnePageHoldsReadsTheRest() {
+        // DAR-BE-447 (5): an order's own returns are read to the end; a repeat exchange past the first page still counts.
+        Map node = orderNode("7", [plainReturn("r1", "2026-07-20T10:00:00Z")], "c1")
+        ((Map) ((Map) node.node).returns).pageInfo = [hasNextPage: true, endCursor: "x1"]
+        List asked = []
+        def executor = { Map cfg, String q, Map vars, Map o ->
+            if (!q.contains("DarpanNestedRest")) return page([node], false)
+            asked.add([vars.id, vars.after])
+            [ok: true, data: [node: [returns: [nodes: [exchangeReturn("r2", "2026-07-20T11:00:00Z"), exchangeReturn("r3", "2026-07-28T10:00:00Z")],
+                                               pageInfo: [hasNextPage: false]]]]]
+        }
+        Map result = ShopifyExchangeSweepSupport.sweepExchanges([:], WINDOW_START, WINDOW_END, [:], executor)
+        assertTrue(result.ok as boolean)
+        assertEquals([["gid://shopify/Order/7", "x1"]], asked)
+        assertEquals(1, ((List) result.exchanges).size())
+        assertEquals(2, ((List<Map>) result.exchanges)[0].exchangeReturnCount)
+        assertEquals("gid://shopify/Return/r3", ((List<Map>) result.exchanges)[0].returnId)
+    }
+
+    @Test
+    void anOrderWhoseReturnsCannotBeReadToTheEndFailsTheSweep() {
+        Map node = orderNode("7", [exchangeReturn("r1", "2026-07-28T10:00:00Z")], "c1")
+        ((Map) ((Map) node.node).returns).pageInfo = [hasNextPage: true, endCursor: "x1"]
+        def executor = { Map cfg, String q, Map vars, Map o -> q.contains("DarpanNestedRest") ? [ok: false, errors: ["throttled"]] : page([node], false) }
+        Map result = ShopifyExchangeSweepSupport.sweepExchanges([:], WINDOW_START, WINDOW_END, [:], executor)
+        assertFalse(result.ok as boolean)
+        assertEquals(["Shopify exchange sweep stopped: Shopify did not give the rest of order 7's returns: throttled"], result.errors)
+    }
 }
+
