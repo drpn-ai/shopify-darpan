@@ -108,14 +108,30 @@ class ShopifyExchangeSweepSupportTests {
     }
 
     @Test
-    void pageCapMarksTruncationInsteadOfLoopingForever() {
+    void sweepsEveryPageHoweverManyThereAre() {
+        // DAR-BE-447 (Aditi 2026-12-02: "nothing should be left unchecked EVER"): gorjana R4's month sweep stopped at 40
+        // pages and called presence "partial". It reads to the last page.
+        int pages = 0
         def executor = { Map cfg, String q, Map vars, Map o ->
-            page([orderNode("${vars.after ?: 'x'}9".toString(), [exchangeReturn("r", "2026-07-28T10:00:00Z")], "c${vars.after ?: 0}".toString())], true)
+            pages++
+            int n = vars.after ? (vars.after as String).substring(1) as int : 0
+            page([orderNode("${n + 1}".toString(), [exchangeReturn("r${n}".toString(), "2026-07-28T10:00:00Z")], "c${n + 1}".toString())], n + 1 < 60)
         }
-        Map result = ShopifyExchangeSweepSupport.sweepExchanges([:], WINDOW_START, WINDOW_END, [maxPages: 3], executor)
+        Map result = ShopifyExchangeSweepSupport.sweepExchanges([:], WINDOW_START, WINDOW_END, [:], executor)
         assertTrue(result.ok as boolean)
-        assertTrue(result.truncated as boolean)
-        assertEquals(3, ((List) result.exchanges).size())
+        assertFalse(result.truncated as boolean)
+        assertEquals(60, pages)
+        assertEquals(60, ((List) result.exchanges).size())
+    }
+
+    @Test
+    void aCursorThatDoesNotMoveFailsTheSweepInsteadOfStoppingQuietly() {
+        def executor = { Map cfg, String q, Map vars, Map o ->
+            page([orderNode("1", [exchangeReturn("r", "2026-07-28T10:00:00Z")], "same")], true)
+        }
+        Map result = ShopifyExchangeSweepSupport.sweepExchanges([:], WINDOW_START, WINDOW_END, [:], executor)
+        assertFalse(result.ok as boolean)
+        assertTrue(((List) result.errors).any { it.toString().contains("cursor") }, "${result.errors}")
     }
 
     @Test

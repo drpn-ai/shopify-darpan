@@ -15,7 +15,6 @@ import java.time.Instant
  */
 class ShopifyExchangeSweepSupport {
     static final int PAGE_SIZE = 100
-    static final int DEFAULT_MAX_PAGES = 40
 
     private static final String SWEEP_QUERY = '''query exchangeSweep($first: Int!, $after: String, $query: String) {
   orders(first: $first, after: $after, query: $query, sortKey: UPDATED_AT) {
@@ -44,14 +43,14 @@ class ShopifyExchangeSweepSupport {
                                               Map options = [:], Closure executor = null) {
         Closure exec = ShopifyLookupScriptSupport.graphqlExecutor(executor)
         Map transportOptions = ShopifyLookupScriptSupport.transportOptions(options)
-        int maxPages = (options?.maxPages instanceof Number) ? ((Number) options.maxPages).intValue() : DEFAULT_MAX_PAGES
         String searchQuery = "updated_at:>='${Instant.ofEpochMilli(windowStartMillis)}' -return_status:no_return".toString()
 
+        // DAR-BE-447 (Aditi 2026-12-02: "nothing should be left unchecked EVER"): every page is read; a month's sweep is
+        // as long as it is. Only a cursor that stops moving ends it, and that fails the sweep rather than cutting it short.
         List<Map<String, Object>> exchanges = []
         String after = null
-        boolean truncated = false
-        for (int pageIndex = 0; ; pageIndex++) {
-            if (pageIndex >= maxPages) { truncated = true; break }
+        Set<String> seenCursors = new HashSet<>()
+        while (true) {
             Map result = (Map) exec(authConfig, SWEEP_QUERY, [first: PAGE_SIZE, after: after, query: searchQuery], transportOptions)
             if (result?.ok != true) {
                 return [ok: false, exchanges: [], truncated: false,
@@ -82,9 +81,12 @@ class ShopifyExchangeSweepSupport {
             Map pageInfo = (Map) (ordersConnection.get('pageInfo') ?: [:])
             if (pageInfo.get('hasNextPage') != true) break
             after = pageInfo.get('endCursor')?.toString()
-            if (!after) break
+            if (!after || !seenCursors.add(after)) {
+                return [ok: false, exchanges: [], truncated: false,
+                        errors: ["Shopify exchange sweep stopped: Shopify said there are more orders but gave no new cursor.".toString()]]
+            }
         }
-        return [ok: true, exchanges: exchanges, truncated: truncated, errors: []]
+        return [ok: true, exchanges: exchanges, truncated: false, errors: []]
     }
 
     /** Earliest return with ≥1 exchange line item whose createdAt is inside [start, end) — presence
