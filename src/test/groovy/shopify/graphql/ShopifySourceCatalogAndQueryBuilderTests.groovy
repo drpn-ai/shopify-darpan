@@ -188,9 +188,14 @@ class ShopifySourceCatalogAndQueryBuilderTests {
         // DAR-BE-260 dropped email: Shopify protected customer data stays at Level 1 (no name, email, phone, address).
         // DRP-172 added returnStatus: Shopify's order-level return state, a scalar, so an exchange held for its return
         // (ON_HOLD + IN_PROGRESS) can be told from an order Shopify never fulfilled.
+        // DAR-BE-453 added shippingLine.title and app.name: the ship method and the creating app (single objects, inline).
         assertEquals(legacyBulkSelection + (["sourceName", "requiresShipping", "transactions.kind", "transactions.status", "transactions.gateway",
-                "transactions.id", "transactions.parentTransaction.id", "subtotalLineItemsQuantity", "returnStatus"] as Set),
+                "transactions.id", "transactions.parentTransaction.id", "subtotalLineItemsQuantity", "returnStatus",
+                "shippingLine.title", "app.name"] as Set),
                 ((List<String>) result.selectedFieldPaths) as Set)
+        assertTrue((result.queryDocument as String).contains("shippingLine {") && (result.queryDocument as String).contains("app {"),
+                result.queryDocument as String)
+        assertFalse((result.queryDocument as String).contains("shippingLines"), "one object, never the connection (bulk children)")
 
         String queryDocument = result.queryDocument as String
         assertTrue(queryDocument.contains("query DarpanShopifyOrdersByDateWindow {"))

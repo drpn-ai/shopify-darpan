@@ -89,6 +89,11 @@ class ShopifySourceCatalog {
             // An online exchange puts its new line on the ORIGINAL order and Shopify holds it (ON_HOLD) until the return
             // arrives (IN_PROGRESS -> RETURNED), so a cause can tell that wait from an order Shopify never fulfilled.
             "returnStatus",
+            // DAR-BE-453: an order's basic facts a finding's card names: its ship method and the app that created it (the
+            // sales channel, where sourceName is an opaque id: Leap's "-L" orders). Single objects, so inline on the bulk
+            // order row; not protected customer data (live on malbon 2026-12-03: "Online Store", "Express Courier (Air)").
+            "shippingLine.title",
+            "app.name",
         ],
         supportedFilters         : [
             updatedAtFrom : [queryName: "updated_at", comparator: ">=", type: "datetime", sortKey: "UPDATED_AT"],
@@ -125,6 +130,8 @@ class ShopifySourceCatalog {
             [fieldPath: "requiresShipping", label: "Requires Shipping", type: "Boolean", selectionPath: "requiresShipping"],
             [fieldPath: "subtotalLineItemsQuantity", label: "Units Ordered", type: "Int", selectionPath: "subtotalLineItemsQuantity"],
             [fieldPath: "returnStatus", label: "Return Status", type: "String", selectionPath: "returnStatus"],
+            [fieldPath: "shippingLine.title", label: "Ship Method", type: "String", selectionPath: "shippingLine.title"],
+            [fieldPath: "app.name", label: "Sales Channel App", type: "String", selectionPath: "app.name"],
             [fieldPath: "transactions.kind", label: "Transaction Kind", type: "String", selectionPath: "transactions.kind"],
             [fieldPath: "transactions.status", label: "Transaction Status", type: "String", selectionPath: "transactions.status"],
             [fieldPath: "transactions.gateway", label: "Transaction Gateway", type: "String", selectionPath: "transactions.gateway"],
