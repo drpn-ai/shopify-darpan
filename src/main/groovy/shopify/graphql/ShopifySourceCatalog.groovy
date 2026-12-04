@@ -408,8 +408,19 @@ class ShopifySourceCatalog {
     ].asImmutable()
 
     /**
+     * DAR-BE-454: what kind of item a line is. A gift card (isGiftCard) or a line needing no shipping (requiresShipping false:
+     * an eGC, a warranty) is one HotWax completes on its own while Shopify leaves it unfulfilled. Both are LineItem
+     * Boolean! fields in every SUPPORTED_API_VERSIONS version (2025-07 and 2026-04 checked).
+     */
+    private static final List<Map<String, Object>> LINE_ITEM_TYPE_FIELDS = [
+        lineItemField("requiresShipping", "Line Item Requires Shipping", "Boolean"),
+        lineItemField("isGiftCard", "Line Item Is Gift Card", "Boolean"),
+    ].asImmutable()
+
+    /**
      * DAR-BE-368 (Aditi: "include the line item details, expecially the SKU"). The orders bulk read plus each order's lines
-     * (id, SKU, name, quantity, current and unfulfilled quantity), asked only by an extract given withLineItems. It may
+     * (id, SKU, name, quantity, current and unfulfilled quantity, and DAR-BE-454 requiresShipping and isGiftCard), asked
+     * only by an extract given withLineItems. It may
      * select a connection because its extractor expects the __parentId child lines and puts them back under their order
      * (ShopifyOrderLinesNesting); SHOPIFY_ORDERS keeps refusing them, so no other read changes.
      */
@@ -425,8 +436,10 @@ class ShopifySourceCatalog {
             "lineItems.quantity",
             "lineItems.currentQuantity",
             "lineItems.unfulfilledQuantity",
+            "lineItems.requiresShipping",
+            "lineItems.isGiftCard",
         ]).asImmutable(),
-        fields                      : ((ORDER_SOURCE.fields as List) + LINE_ITEM_STATE_FIELDS).asImmutable(),
+        fields                      : ((ORDER_SOURCE.fields as List) + LINE_ITEM_STATE_FIELDS + LINE_ITEM_TYPE_FIELDS).asImmutable(),
     ]).asImmutable()
 
     /** Sources an extract reads by id but the field picker never lists (listSources). */

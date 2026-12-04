@@ -163,9 +163,9 @@ class ShopifyExtractScriptCharacterizationTests {
         bulkResponder = { -> [ok: true, bulkOperation: [id: "gid://shopify/BulkOperation/8", status: "COMPLETED"], records: [
                 [id: "gid://shopify/Order/2001", name: "#2001", displayFulfillmentStatus: "UNFULFILLED", transactions: []],
                 [id: "gid://shopify/LineItem/71", sku: "SKU-A", name: "Anorak", quantity: 2, currentQuantity: 2,
-                 unfulfilledQuantity: 2, __parentId: "gid://shopify/Order/2001"],
+                 unfulfilledQuantity: 2, requiresShipping: true, isGiftCard: false, __parentId: "gid://shopify/Order/2001"],
                 [id: "gid://shopify/LineItem/72", sku: "SKU-B", name: "Cap", quantity: 1, currentQuantity: 0,
-                 unfulfilledQuantity: 0, __parentId: "gid://shopify/Order/2001"],
+                 unfulfilledQuantity: 0, requiresShipping: false, isGiftCard: true, __parentId: "gid://shopify/Order/2001"],
                 [id: "gid://shopify/Order/2002", name: "#2002", displayFulfillmentStatus: "FULFILLED", transactions: []],
         ]] }
         Map result = call("extract#ShopifyOrders", "orders-with-lines", window() + [withLineItems: true])
@@ -173,8 +173,11 @@ class ShopifyExtractScriptCharacterizationTests {
         assertTrue(bulkCalls[-1].queryDocument.toString().contains("lineItems"), "the lines are selected")
         List<Map> written = records(result)
         assertEquals(["2001", "2002"], written*.id)
-        assertEquals([[id: "71", sku: "SKU-A", name: "Anorak", quantity: 2, currentQuantity: 2, unfulfilledQuantity: 2],
-                      [id: "72", sku: "SKU-B", name: "Cap", quantity: 1, currentQuantity: 0, unfulfilledQuantity: 0]],
+        assertTrue(bulkCalls[-1].queryDocument.toString().contains("isGiftCard"), "DAR-BE-454: and each line's item type")
+        assertEquals([[id: "71", sku: "SKU-A", name: "Anorak", quantity: 2, currentQuantity: 2, unfulfilledQuantity: 2,
+                       requiresShipping: true, isGiftCard: false],
+                      [id: "72", sku: "SKU-B", name: "Cap", quantity: 1, currentQuantity: 0, unfulfilledQuantity: 0,
+                       requiresShipping: false, isGiftCard: true]],
                 written[0].lineItems)
         assertEquals([], written[1].lineItems)
         assertEquals(2, result.recordCount)

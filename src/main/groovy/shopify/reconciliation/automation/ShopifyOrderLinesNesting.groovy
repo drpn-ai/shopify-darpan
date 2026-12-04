@@ -55,7 +55,10 @@ class ShopifyOrderLinesNesting {
         currentGid = null
     }
 
-    /** A line as an audit reads it: its numeric id (HotWax keeps it as the item's externalId), SKU, name, quantities. */
+    /**
+     * A line as an audit reads it: its numeric id (HotWax keeps it as the item's externalId), SKU, name, quantities, and
+     * (DAR-BE-454) Shopify's own requiresShipping and isGiftCard, null when the read did not give them.
+     */
     static Map<String, Object> line(Map<String, Object> record) {
         String gid = ValueSupport.normalize(record.get("id"))
         def matcher = gid ? (gid =~ /(\d+)$/) : null
@@ -64,6 +67,8 @@ class ShopifyOrderLinesNesting {
                 name               : ValueSupport.normalize(record.get("name")),
                 quantity           : record.get("quantity"),
                 currentQuantity    : record.get("currentQuantity"),
-                unfulfilledQuantity: record.get("unfulfilledQuantity")] as Map<String, Object>
+                unfulfilledQuantity: record.get("unfulfilledQuantity"),
+                requiresShipping   : record.get("requiresShipping"),
+                isGiftCard         : record.get("isGiftCard")] as Map<String, Object>
     }
 }
