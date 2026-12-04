@@ -375,5 +375,52 @@ class ShopifyCompletedReturnsSupportTests {
         assertEquals([], result.records)
         assertEquals(["Shopify did not give the rest of order 7's returns, so completed returns were not checked: throttled"], result.errors)
     }
-}
 
+    /**
+     * DRP-191 (Malbon 2026-12-03: November's "Re-check all" left 4 store exchange findings unchecked, "cannot read by key").
+     * A read by key searches those orders, not the window net, and keeps every other rule: a return completed outside the
+     * window still gives no row, so a re-check asks the same question the finding was raised on.
+     */
+    @Test
+    void aReadByKeySearchesThoseOrdersAndKeepsTheWindowRule() {
+        List calls = []
+        Map result = ShopifyCompletedReturnsSupport.extract(CONFIG, "exchanged", WINDOW_START, WINDOW_END, [lookupIds: ["2", "5"]],
+                { Map cfg, String query, Map vars, Map opts -> calls.add(vars); page([ORDERS[1], ORDERS[4]], false) })
+        assertEquals([], result.errors)
+        assertEquals(["(id:2 OR id:5) AND -return_status:no_return"], calls*.query)
+        assertEquals(["2"], ((List) result.records)*.orderId, "order 5's exchange closed before the window: no row, as in the window read")
+        assertEquals(["(id:2 OR id:5) AND -return_status:no_return"], result.requestMetadata.searches)
+    }
+
+    /** Past one search's worth of ids, each chunk is its own search, read to its last page. */
+    @Test
+    void aReadByManyKeysAsksOneSearchPerChunk() {
+        List<String> ids = (1..(ShopifyExtractSupport.LOOKUP_IDS_PER_BULK + 1)).collect { "${it}".toString() }
+        List queries = []
+        ShopifyCompletedReturnsSupport.extract(CONFIG, "exchanged", WINDOW_START, WINDOW_END, [lookupIds: ids],
+                { Map cfg, String query, Map vars, Map opts -> queries.add(vars.query); page([], false) })
+        assertEquals(2, queries.size())
+        assertTrue(((String) queries[1]).startsWith("(id:${ShopifyExtractSupport.LOOKUP_IDS_PER_BULK + 1})"), "${queries[1]}")
+    }
+
+    /** A read by no keys reads nothing: never the whole window. */
+    @Test
+    void aReadByNoKeysAsksShopifyNothing() {
+        List calls = []
+        Map result = ShopifyCompletedReturnsSupport.extract(CONFIG, "exchanged", WINDOW_START, WINDOW_END, [lookupIds: []],
+                { Map cfg, String query, Map vars, Map opts -> calls.add(vars); page(ORDERS, false) })
+        assertEquals([[], [], []], [calls, result.records, result.errors])
+    }
+
+    /** The ids are joined into Shopify's search syntax, so one that is not all digits could widen the search: refused, unasked. */
+    @Test
+    void aKeyThatIsNotAnOrderIdRefusesTheReadBeforeShopifyIsAsked() {
+        List calls = []
+        Map result = ShopifyCompletedReturnsSupport.extract(CONFIG, "exchanged", WINDOW_START, WINDOW_END,
+                [lookupIds: ["2", "1 OR created_at:>2020-01-01"]],
+                { Map cfg, String query, Map vars, Map opts -> calls.add(vars); page(ORDERS, false) })
+        assertEquals([], calls)
+        assertEquals([], result.records)
+        assertEquals(["Shopify completed returns can be read by order id (digits) only, not by: 1 OR created_at:>2020-01-01"], result.errors)
+    }
+}

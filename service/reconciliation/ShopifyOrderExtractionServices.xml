@@ -285,6 +285,14 @@
                     order-level refunds list, since only emptiness of that nested connection is ever
                     read, never its count.</description>
             </parameter>
+            <parameter name="lookupKeys" type="List">
+                <description>DRP-191. A completedReturns read only: read these orders by order id instead of the window's
+                    net (an audit re-checking its open findings); every other rule, the closedAt window included, is
+                    unchanged. An empty list reads nothing. Refused for a per-event read.</description>
+            </parameter>
+            <parameter name="lookupKeyField">
+                <description>The record field lookupKeys name: orderId, or blank. Any other field is refused.</description>
+            </parameter>
             <parameter name="completedReturns">
                 <description>DAR-BE-137. Set to read one row per ORDER with a return completed (CLOSED, closedAt in the
                     window) instead of refund/return events: "refunded" keeps orders whose completed return has a refund,

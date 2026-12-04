@@ -54,6 +54,7 @@ class ShopifyExtractScriptCharacterizationTests {
     List<Map> authCalls = []
     List<Map> bulkCalls = []
     List<Map> returnRefsCalls = []
+    List<Map> completedReturnsCalls = []
     List<File> downloadDirectories = []
     Map authConfigFixture
     String authError
@@ -82,6 +83,10 @@ class ShopifyExtractScriptCharacterizationTests {
                                       executorPassed: executor != null])
             return self.returnRefsResponder.call()
         }
+        ShopifyCompletedReturnsSupport.metaClass.static.extract = { Map cfg, String kind, long windowStart, long windowEnd, Map options ->
+            self.completedReturnsCalls.add([kind: kind, options: options])
+            return [records: [[orderId: "19006608703582"]], warnings: [], errors: [], requestMetadata: [:]]
+        }
     }
 
     @AfterAll
@@ -89,6 +94,7 @@ class ShopifyExtractScriptCharacterizationTests {
         GroovySystem.metaClassRegistry.removeMetaClass(ShopifyAuthConfigSupport)
         GroovySystem.metaClassRegistry.removeMetaClass(ShopifyBulkOperationClient)
         GroovySystem.metaClassRegistry.removeMetaClass(ShopifyReturnRefsSupport)
+        GroovySystem.metaClassRegistry.removeMetaClass(ShopifyCompletedReturnsSupport)
         ReconciliationSmokeTestSupport.cleanupMoqui(ec)
     }
 
@@ -98,6 +104,7 @@ class ShopifyExtractScriptCharacterizationTests {
         authCalls.clear()
         bulkCalls.clear()
         returnRefsCalls.clear()
+        completedReturnsCalls.clear()
         downloadDirectories.clear()
         authError = null
         authConfigFixture = [shopApiUrl : "https://krewe-test.myshopify.com", apiVersion: "2025-01",
@@ -477,6 +484,34 @@ class ShopifyExtractScriptCharacterizationTests {
         assertFalse(completed.dataAvailable as boolean)
         assertTrue((completed.errors as List).toString().contains("completedReturns"), completed.errors.toString())
         assertEquals(0, returnRefsCalls.size(), "a refused window field never reaches Shopify")
+    }
+
+    /**
+     * DRP-191: an audit's re-check reads a completed-returns side by the findings' order ids (Malbon R7, automation 100517,
+     * refused "cannot read by key" on 2026-12-03). The keys reach the read cleaned; a read without them sends none.
+     */
+    @Test
+    void aCompletedReturnsReadIsReadByTheFindingsOrderIds() {
+        Map byKey = call("extract#ShopifyOrderReturnRefs", "return-refs-completed-by-key",
+                window() + [completedReturns: "exchanged", lookupKeys: ["19006608703582", " 19013122850910 ", "19006608703582", ""],
+                            lookupKeyField: "orderId"])
+        assertEquals([], byKey.errors)
+        assertEquals(1, byKey.recordCount)
+        assertEquals(["19006608703582", "19013122850910"], completedReturnsCalls[0].options.lookupIds)
+        call("extract#ShopifyOrderReturnRefs", "return-refs-completed-window", window() + [completedReturns: "exchanged"])
+        assertFalse(((Map) completedReturnsCalls[1].options).containsKey("lookupIds"), "a window read sends no keys")
+    }
+
+    /** DRP-191: only a completed-returns read, by its order id, can be read by key; anything else is refused before Shopify. */
+    @Test
+    void aReadByKeyIsRefusedInWordsWhereItCannotBeAnswered() {
+        Map events = call("extract#ShopifyOrderReturnRefs", "return-refs-events-by-key", window() + [lookupKeys: ["1"], lookupKeyField: "orderId"])
+        assertFalse(events.dataAvailable as boolean)
+        assertTrue((events.errors as List).toString().contains("completedReturns"), events.errors.toString())
+        Map otherField = call("extract#ShopifyOrderReturnRefs", "return-refs-completed-by-return",
+                window() + [completedReturns: "exchangedEach", lookupKeys: ["1"], lookupKeyField: "returnId"])
+        assertTrue((otherField.errors as List).toString().contains("returnId"), otherField.errors.toString())
+        assertEquals([0, 0], [returnRefsCalls.size(), completedReturnsCalls.size()])
     }
 
     @Test

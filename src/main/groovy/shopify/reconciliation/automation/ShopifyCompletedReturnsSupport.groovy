@@ -89,57 +89,74 @@ class ShopifyCompletedReturnsSupport {
         }
         Map transportOptions = [connectTimeoutMillis: options?.connectTimeoutMillis, readTimeoutMillis: options?.readTimeoutMillis,
                                 maxAttempts         : options?.maxAttempts]
-        String search = "updated_at:>='${Instant.ofEpochMilli(windowStartMillis)}' AND -return_status:no_return".toString()
+        // DRP-191: a read by key (an audit re-checking its open findings) searches those order ids instead of the window
+        // net; everything after the search, the closedAt window included, is the same. No keys reads nothing.
+        boolean byKey = options?.lookupIds instanceof List
+        List<String> lookupIds = byKey ? ((List) options.lookupIds).collect { normalize(it) }.findAll { it }.unique() as List<String> : []
+        // The ids are joined into Shopify's search syntax, so anything but digits could change the search (as the orders
+        // read's idList filter, ShopifyGraphqlQueryBuilder): the whole read is refused before Shopify is asked.
+        List<String> notIds = lookupIds.findAll { !(it ==~ /\d+/) }
+        if (notIds) {
+            return [records: [], warnings: [], requestMetadata: [:],
+                    errors : ["Shopify completed returns can be read by order id (digits) only, not by: ${notIds.join(', ')}".toString()]]
+        }
+        List<String> searches = byKey
+                ? ShopifyExtractSupport.lookupIdChunks(lookupIds)
+                    .collect { List<String> chunk -> "(${chunk.collect { "id:${it}" }.join(" OR ")}) AND -return_status:no_return".toString() }
+                : ["updated_at:>='${Instant.ofEpochMilli(windowStartMillis)}' AND -return_status:no_return".toString()]
 
         List<Map<String, Object>> records = []
         List<String> warnings = []
         Map<String, Integer> nested = [calls: 0]
-        Set<String> cursors = new HashSet<String>()
-        String after = null
         int pages = 0
         int pageSize = PAGE_SIZE
-        while (true) {
-            pages++
-            Map variables = [first: pageSize, after: after, query: search, returnsFirst: RETURNS_PER_ORDER,
-                             linesFirst: LINES_PER_ORDER, exchangeItemsFirst: EXCHANGE_ITEMS_PER_RETURN]
-            if (kind == ORDER_REFUNDED) variables.orderRefundsFirst = ORDER_REFUNDS_PER_ORDER
-            Map result = (Map) exec(authConfig, kind == ORDER_REFUNDED ? ORDER_REFUNDED_QUERY : QUERY, variables, transportOptions)
-            // Each order asks for its lines, returns and exchange items, so a page can cost more than Shopify allows
-            // in one query. That refusal is not a failure: the same page is asked again with half as many orders.
-            if (result?.ok != true && pageSize > 1 && overCostLimit(result)) {
-                pageSize = Math.max(1, (int) (pageSize / 2))
-                pages--
-                continue
-            }
-            if (result?.ok != true) {
-                return [records: [], warnings: warnings, requestMetadata: [:],
-                        errors : ((result?.errors ?: ["Shopify completed-returns read failed."]) as List).collect { it.toString() }]
-            }
-            Map orders = (Map) (((Map) (result.data ?: [:])).get("orders") ?: [:])
-            for (Object node : (List) (orders.get("nodes") ?: [])) {
-                String unread = readWhole(exec, authConfig, transportOptions, (Map) node, kind, nested)
-                if (unread) return [records: [], warnings: warnings, requestMetadata: [:], errors: [unread]]
-            }
-            ((List) (orders.get("nodes") ?: [])).each { Object node ->
-                if (kind == EXCHANGED_EACH) {
-                    records.addAll(toExchangeRecords((Map) node, windowStartMillis, windowEndMillis, warnings))
-                    return
+        for (String search : searches) {
+            Set<String> cursors = new HashSet<String>()
+            String after = null
+            while (true) {
+                pages++
+                Map variables = [first: pageSize, after: after, query: search, returnsFirst: RETURNS_PER_ORDER,
+                                 linesFirst: LINES_PER_ORDER, exchangeItemsFirst: EXCHANGE_ITEMS_PER_RETURN]
+                if (kind == ORDER_REFUNDED) variables.orderRefundsFirst = ORDER_REFUNDS_PER_ORDER
+                Map result = (Map) exec(authConfig, kind == ORDER_REFUNDED ? ORDER_REFUNDED_QUERY : QUERY, variables, transportOptions)
+                // Each order asks for its lines, returns and exchange items, so a page can cost more than Shopify allows
+                // in one query. That refusal is not a failure: the same page is asked again with half as many orders.
+                if (result?.ok != true && pageSize > 1 && overCostLimit(result)) {
+                    pageSize = Math.max(1, (int) (pageSize / 2))
+                    pages--
+                    continue
                 }
-                Map record = toRecord((Map) node, kind, windowStartMillis, windowEndMillis, warnings)
-                if (record) records.add(record)
+                if (result?.ok != true) {
+                    return [records: [], warnings: warnings, requestMetadata: [:],
+                            errors : ((result?.errors ?: ["Shopify completed-returns read failed."]) as List).collect { it.toString() }]
+                }
+                Map orders = (Map) (((Map) (result.data ?: [:])).get("orders") ?: [:])
+                for (Object node : (List) (orders.get("nodes") ?: [])) {
+                    String unread = readWhole(exec, authConfig, transportOptions, (Map) node, kind, nested)
+                    if (unread) return [records: [], warnings: warnings, requestMetadata: [:], errors: [unread]]
+                }
+                ((List) (orders.get("nodes") ?: [])).each { Object node ->
+                    if (kind == EXCHANGED_EACH) {
+                        records.addAll(toExchangeRecords((Map) node, windowStartMillis, windowEndMillis, warnings))
+                        return
+                    }
+                    Map record = toRecord((Map) node, kind, windowStartMillis, windowEndMillis, warnings)
+                    if (record) records.add(record)
+                }
+                Map pageInfo = (Map) (orders.get("pageInfo") ?: [:])
+                if (pageInfo.get("hasNextPage") != true) break
+                // DAR-BE-447 (5): every page is read; a cursor that does not move fails the read, never a quiet stop.
+                String next = normalize(pageInfo.get("endCursor"))
+                if (!next || !cursors.add(next)) {
+                    return [records: [], warnings: warnings, requestMetadata: [:],
+                            errors : ["Shopify said there are more orders but gave no new cursor, so completed returns were not checked."]]
+                }
+                after = next
             }
-            Map pageInfo = (Map) (orders.get("pageInfo") ?: [:])
-            if (pageInfo.get("hasNextPage") != true) break
-            // DAR-BE-447 (5): every page is read; a cursor that does not move fails the read, never a quiet stop.
-            String next = normalize(pageInfo.get("endCursor"))
-            if (!next || !cursors.add(next)) {
-                return [records: [], warnings: warnings, requestMetadata: [:],
-                        errors : ["Shopify said there are more orders but gave no new cursor, so completed returns were not checked."]]
-            }
-            after = next
         }
         return [records: records, errors: [], warnings: warnings,
-                requestMetadata: [completedReturns: kind, ordersPages: pages, ordersPageSize: pageSize, search: search,
+                requestMetadata: [completedReturns: kind, ordersPages: pages, ordersPageSize: pageSize,
+                                  (byKey ? "searches" : "search"): (byKey ? searches : searches[0]),
                                   nestedCalls: nested.calls]]
     }
 

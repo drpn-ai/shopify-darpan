@@ -22,6 +22,20 @@ if (windowFieldValue && (windowFieldValue != "createdAt" || completedReturns)) {
     recordCount = 0
     return
 }
+// DRP-191: a read by key (an audit re-checking its open findings) is answered only by a completedReturns read, one row
+// per order, by its order id: an event's refund or return id is not a search Shopify's orders take.
+List<String> idKeys = (lookupKeys instanceof List) ? ((List) lookupKeys).collect { ValueSupport.normalize(it) }.findAll { it }.unique() as List<String> : null
+String keyRefusal = idKeys == null ? null
+        : !completedReturns ? "Shopify return refs can be read by key only as completedReturns (one row per order), not per refund or return."
+        : !(ValueSupport.normalize(lookupKeyField) in [null, "orderId"]) ? "Shopify completed returns can be read by order id only, not by ${lookupKeyField}.".toString()
+        : null
+if (keyRefusal) {
+    errors = [keyRefusal]
+    warnings = outputWarnings
+    dataAvailable = false
+    recordCount = 0
+    return
+}
 // DAR-BE-320: count every call this extract makes to Shopify (requestMetadata.shopifyCalls).
 ShopifyCallTally.start()
 
@@ -60,7 +74,8 @@ Timestamp sourceWindowEnd = (Timestamp) window.end
 // completed in the window (refunded, exchanged or orderRefunded), for a tenant whose returns are checked in NetSuite.
 Map extraction = completedReturns ? ShopifyCompletedReturnsSupport.extract(ShopifyAuthConfigSupport.transportConfig(authConfig),
         completedReturns as String, sourceWindowStart.time, sourceWindowEnd.time,
-        [connectTimeoutMillis: connectTimeoutMillis, readTimeoutMillis: readTimeoutMillis, maxAttempts: maxAttempts])
+        [connectTimeoutMillis: connectTimeoutMillis, readTimeoutMillis: readTimeoutMillis, maxAttempts: maxAttempts]
+                + (idKeys != null ? [lookupIds: idKeys] : [:]))
         : ShopifyReturnRefsSupport.extractReturnRefs(ShopifyAuthConfigSupport.transportConfig(authConfig),
         window.startText, window.endText, [
         pageSize            : ValueSupport.normalizeInt(pageSize, 100),
