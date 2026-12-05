@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Shopify migrations, registered with darpan core's migration supervisor (run#PendingMigrations). -->
+<entity-facade-xml type="darpan-seed">
+
+    <darpan.migration.DarpanMigration migrationId="SHOPIFY_API_2026_10" componentName="shopify-darpan"
+            serviceName="migration.ShopifyMigrationServices.migrate#ApiVersionTo202610"
+            sequenceNum="290" supportsDryRun="Y" enabled="Y"
+            description="Shopify retires Admin API 2026-01 on 2027-01-16 15:00 UTC (DAR-BE-456). Moves every Shopify connection
+                on an older dated version (live, switched off or in the bin) to 2026-10; unstable and newer are left. The dry run
+                lists each connection by tenant, old and new version. Run it after the release that supports 2026-10 is live.
+                Idempotent."/>
+
+</entity-facade-xml>

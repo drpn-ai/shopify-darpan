@@ -528,7 +528,7 @@ class ShopifyReturnRefsSupport {
      * a RefundConnection — "the refunds associated with the return" — confirmed
      * present (non-null, no required args) on every DATED API version this catalog supports (2025-07,
      * 2025-10, 2026-01, 2026-04; checked directly against shopify.dev's schema reference for each
-     * version, not assumed) — unlike the earlier Refund.return candidate, this removes the exact
+     * version, not assumed; 2026-07 and 2026-10, added by DAR-BE-456, on their release notes: no removals) — unlike the earlier Refund.return candidate, this removes the exact
      * document-validation risk (an invalid field failing the WHOLE query) that justified refusing to
      * select a field speculatively before. A return whose `refunds` connection comes back EMPTY has
      * no refund and gets its own RETURN row; a return with ANY refund is skipped — its refund's own

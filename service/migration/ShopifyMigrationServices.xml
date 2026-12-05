@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Shopify migrations, registered with darpan core's migration supervisor (run#PendingMigrations) in
+     data/ShopifyMigrationSeedData.xml. -->
+<services xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+        xsi:noNamespaceSchemaLocation="http://moqui.org/xsd/service-definition-3.xsd">
+
+    <service verb="migrate" noun="ApiVersionTo202610" authenticate="false" allow-remote="false">
+        <description>DAR-BE-456, migration SHOPIFY_API_2026_10: every Shopify connection (live, switched off or in the bin) on a
+            dated Admin API version older than 2026-10 moves to 2026-10, before Shopify retires 2026-01 on 2027-01-16 15:00 UTC.
+            unstable and newer versions are left alone; a value that is not a dated version is named and left. The dry run lists
+            each connection, tenant by tenant, with its old and new version. Idempotent: a second run changes nothing. Not
+            remote: run#PendingMigrations calls it with authz disabled. Rules: shopify.migration.ShopifyApiVersionMove.</description>
+        <in-parameters>
+            <parameter name="dryRun" type="Boolean" default="false"/>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="rowsChangedCount" type="Integer"/>
+            <parameter name="messages" type="List"><parameter name="message"/></parameter>
+        </out-parameters>
+        <actions>
+            <set field="result" from="shopify.migration.ShopifyApiVersionMove.run(ec, dryRun as boolean)"/>
+            <set field="rowsChangedCount" from="result.rowsChangedCount"/>
+            <set field="messages" from="result.messages"/>
+        </actions>
+    </service>
+
+</services>

@@ -13,6 +13,8 @@ class ShopifySourceCatalog {
         "2025-10",
         "2026-01",
         "2026-04",
+        "2026-07",
+        "2026-10",
         "unstable",
     ].asImmutable()
 
@@ -266,7 +268,8 @@ class ShopifySourceCatalog {
             // REVISION 2026-08-18 (returns-refund-grain-alignment plan narrowing): Return.refunds
             // confirmed present — non-null RefundConnection, no required args — on every DATED API
             // version this catalog supports (2025-07, 2025-10, 2026-01, 2026-04; checked directly
-            // against shopify.dev's schema reference for each, not assumed). Selected ONLY to test
+            // against shopify.dev's schema reference for each, not assumed; 2026-07 and 2026-10, added by
+            // DAR-BE-456, on their release notes: no removals). Selected ONLY to test
             // emptiness (does this return have at least one refund) — see
             // ShopifyReturnRefsSupport.toRecords for why that question matters and why `status` could
             // not answer it. `.id` is the sole leaf, mirroring the other id-only selections above; no

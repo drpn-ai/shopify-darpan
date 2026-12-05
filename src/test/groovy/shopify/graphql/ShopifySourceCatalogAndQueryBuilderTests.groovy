@@ -283,6 +283,17 @@ class ShopifySourceCatalogAndQueryBuilderTests {
     }
 
     @Test
+    void everySourceRunsOnTheVersionsConnectionsMoveTo() {
+        // DAR-BE-456: migration SHOPIFY_API_2026_10 moves every connection to 2026-10 (2026-01 retires 2027-01-16); a source
+        // missing either version would refuse every read on a moved connection. Release notes 2026-04/07/10 checked: no removals.
+        ["2026-07", "2026-10"].each { String version ->
+            assertEquals([ShopifySourceCatalog.SHOPIFY_ORDERS, ShopifySourceCatalog.SHOPIFY_ORDER_RETURN_REFS, ShopifySourceCatalog.SHOPIFY_ORDER_LINE_UNITS] as Set,
+                    ShopifySourceCatalog.listSources(version)*.sourceDefinitionId as Set, version)
+            assertNotNull(ShopifySourceCatalog.getSource(ShopifySourceCatalog.SHOPIFY_ORDERS_WITH_LINES, version), version)
+        }
+    }
+
+    @Test
     void theLineUnitsSourceIsAvailableOnTheApiVersionProductionRuns() {
         // gorjana prod runs 2024-10 while SUPPORTED_API_VERSIONS starts at 2025-07 (observed on
         // DAR-BE-034). A source this feature cannot use on the one tenant it was built for is
