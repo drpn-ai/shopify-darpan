@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  DAR-ADMIN-020. When Shopify retires each Admin API version and which live connections, in every tenant, still name it,
+  so connections move before Shopify starts answering them with another version. admin.* and therefore inside the
+  DARPAN_ADMIN_API fence (the pattern admin\..* covers this file); each service checks super admin again first.
+-->
+<services xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+        xsi:noNamespaceSchemaLocation="http://moqui.org/xsd/service-definition-3.xsd">
+
+    <service verb="list" noun="ShopifyApiVersions" allow-remote="true" authenticate="true">
+        <description>Every Shopify API version a live connection names, every dated version Darpan supports and every
+            saved one: its retirement date (saved, or Shopify's rule), days left, state (OK, DUE within warnDays, RETIRED,
+            UNDATED) and the connections on it.</description>
+        <out-parameters>
+            <parameter name="shopifyApiVersions" type="List"/>
+            <parameter name="warnDays" type="Integer"/>
+        </out-parameters>
+        <actions>
+            <if condition="!darpan.admin.AdminAccessSupport.requireSuperAdmin(ec)"><return/></if>
+            <set field="shopifyApiVersions" from="shopify.facade.settings.ShopifyApiVersionSupport.loadBoard(ec)"/>
+            <set field="warnDays" from="shopify.facade.settings.ShopifyApiVersionSupport.WARN_DAYS"/>
+        </actions>
+    </service>
+
+    <service verb="save" noun="ShopifyApiVersion" allow-remote="true" authenticate="true">
+        <description>Saves the date Shopify retires a version, when it is not Shopify's usual one. An empty retiresDate
+            removes the saved date, so the version goes back to Shopify's rule.</description>
+        <in-parameters>
+            <parameter name="apiVersion" required="true"><description>A dated version, such as 2026-10.</description></parameter>
+            <parameter name="retiresDate" type="Timestamp"/>
+            <parameter name="note"/>
+        </in-parameters>
+        <out-parameters><parameter name="shopifyApiVersion" type="Map"/></out-parameters>
+        <actions>
+            <if condition="!darpan.admin.AdminAccessSupport.requireSuperAdmin(ec)"><return/></if>
+            <set field="version" from="shopify.facade.settings.ShopifyApiVersionSupport.normalizeVersion(apiVersion)"/>
+            <if condition="!(version ==~ /\d{4}-(0[1-9]|1[0-2])/)">
+                <return error="true" message="An API version is a year and month, such as 2026-10."/>
+            </if>
+            <entity-find-one entity-name="darpan.shopify.ShopifyApiVersion" value-field="saved" for-update="true">
+                <field-map field-name="apiVersion" from="version"/></entity-find-one>
+            <if condition="retiresDate">
+                <if condition="saved == null">
+                    <entity-make-value entity-name="darpan.shopify.ShopifyApiVersion" value-field="saved"/>
+                    <set field="saved.apiVersion" from="version"/>
+                </if>
+                <set field="saved.retiresDate" from="retiresDate"/>
+                <set field="saved.note" from="note?.trim() ?: null"/>
+                <entity-create value-field="saved" or-update="true"/>
+                <else>
+                    <if condition="saved != null"><entity-delete value-field="saved"/></if>
+                </else>
+            </if>
+            <set field="shopifyApiVersion" from="shopify.facade.settings.ShopifyApiVersionSupport.loadBoard(ec).find { it.apiVersion == version }"/>
+        </actions>
+    </service>
+</services>

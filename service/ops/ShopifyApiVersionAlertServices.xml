@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  DAR-ADMIN-020. Run daily by send_ShopifyApiVersionAlerts_daily (data/ShopifyApiVersionSeedData.xml). Tells Darpan's
+  alerts room (errors.chat.webhookUrl, never a client room) when a Shopify API version a live connection names is 90, 30
+  or 7 days from retiring, and every day once it has retired or has no retirement date. The rules: ShopifyApiVersionSupport.
+-->
+<services xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+        xsi:noNamespaceSchemaLocation="http://moqui.org/xsd/service-definition-3.xsd">
+
+    <service verb="send" noun="ShopifyApiVersionAlerts" authenticate="false" allow-remote="false" transaction="ignore">
+        <description>Posts one message to the alerts room when a Shopify API version in use reaches a warning day, has
+            retired or has no date; otherwise posts nothing.</description>
+        <out-parameters>
+            <parameter name="posted" type="Boolean"/>
+            <parameter name="versionsNeedingAttention" type="Integer"/>
+        </out-parameters>
+        <actions>
+            <set field="result" from="shopify.facade.settings.ShopifyApiVersionSupport.sendAlerts(ec)"/>
+            <set field="posted" from="result.posted"/>
+            <set field="versionsNeedingAttention" from="result.versionsNeedingAttention"/>
+            <log level="info" message="Shopify API version alerts: posted ${posted}, versions needing attention ${versionsNeedingAttention}"/>
+        </actions>
+    </service>
+</services>

@@ -101,4 +101,14 @@
         <field name="consumedDate" type="date-time"/>
     </entity>
 
+    <!-- DAR-ADMIN-020 -->
+    <entity entity-name="ShopifyApiVersion" package="darpan.shopify" use="configuration">
+        <description>A retirement date saved for a Shopify Admin API version, for when Shopify departs from its rule (the
+            16th of the same month a year later, 15:00 UTC; ShopifyApiVersionSupport). Platform-owned, no tenant column;
+            written only by super admins (admin.ShopifyApiVersionAdminServices). Never seeded, so a deploy never overwrites it.</description>
+        <field name="apiVersion" type="id" is-pk="true"><description>Such as 2026-10.</description></field>
+        <field name="retiresDate" type="date-time" cannot-be-null="true"/>
+        <field name="note" type="text-medium"/>
+    </entity>
+
 </entities>

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  DAR-ADMIN-020: the daily Shopify API version check. Only the job is seeded: retirement dates come from Shopify's rule,
+  and a date saved in the admin app (darpan.shopify.ShopifyApiVersion) is never seeded, because a deploy's darpan-seed
+  load is an upsert and would overwrite it.
+-->
+<entity-facade-xml type="darpan-seed">
+    <!-- 03:30 server time (UTC) = 09:00 IST. -->
+    <moqui.service.job.ServiceJob jobName="send_ShopifyApiVersionAlerts_daily" expireLockTime="360"
+            description="Tell Darpan's alerts room when a Shopify API version a live connection uses is 90, 30 or 7 days from retiring, and every day once it has retired."
+            serviceName="ops.ShopifyApiVersionAlertServices.send#ShopifyApiVersionAlerts" defaultCronExpression="0 30 3 * * ?" defaultPaused="N" minIntervalMinutes="1440"/>
+</entity-facade-xml>
