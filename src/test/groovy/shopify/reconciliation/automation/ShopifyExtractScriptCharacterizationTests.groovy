@@ -182,10 +182,13 @@ class ShopifyExtractScriptCharacterizationTests {
         assertEquals([], written[1].lineItems)
         assertEquals(2, result.recordCount)
         assertEquals(0, ((Map) result.requestMetadata).orphanLines)
+        // DAR-BE-457: the lines with nothing left to fulfil (72, never shipped) for item-level R4; none on an order with none.
+        assertEquals(["72", ""], written*.closedLineIds)
 
         bulkResponder = { -> ordersBulkResult() }
-        call("extract#ShopifyOrders", "orders-without-lines", window())
+        Map lean = call("extract#ShopifyOrders", "orders-without-lines", window())
         assertFalse(bulkCalls[-1].queryDocument.toString().contains("lineItems"), "off, the read is unchanged")
+        assertFalse(records(lean).any { it.containsKey("closedLineIds") }, "and lines not read claim nothing: no field")
     }
 
     @Test
