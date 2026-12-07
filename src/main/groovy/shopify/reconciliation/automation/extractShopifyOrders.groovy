@@ -40,6 +40,9 @@ Closure<Map<String, Object>> normalizeShopifyOrderRecord = { Map<String, Object>
     normalizedRecord.isFulfilled = normalize(normalizedRecord.displayFulfillmentStatus) == "FULFILLED" ? "Y" : "N"
     // DAR-BE-434 (RAILS R13): compared against HotWax isCancelled ("isCancelled requires isCancelled").
     normalizedRecord.isCancelled = ShopifyOrderFlags.isCancelled(normalizedRecord.cancelledAt)
+    // DAR-BE-457: the lines with nothing left to fulfil (null unless withLineItems read them); compared against HotWax
+    // completedLineIds ("closedLineIds contains all completedLineIds").
+    normalizedRecord.closedLineIds = ShopifyOrderFlags.closedLineIds(normalizedRecord.get(ShopifyOrderLinesNesting.LINE_ITEMS_FIELD))
     // DAR-BE-251: units ordered, compared against HotWax itemQuantity (the sum of its item rows' quantities).
     if (normalizedRecord.subtotalLineItemsQuantity != null) normalizedRecord.itemQuantity = normalize(normalizedRecord.subtotalLineItemsQuantity)
     return normalizedRecord
