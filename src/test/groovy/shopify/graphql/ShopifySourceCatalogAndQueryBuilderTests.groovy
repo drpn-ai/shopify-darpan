@@ -505,6 +505,24 @@ class ShopifySourceCatalogAndQueryBuilderTests {
     }
 
     @Test
+    void viaEventSubjectReadsTheSameOrderSelectionAsTheSubjectOfEachEvent() {
+        // DAR-BE-447 (8): an order past Shopify's 60-day read limit is read as its event's subject; the selection is the
+        // by-id one, character for character, so the order is judged on exactly what a readable order is.
+        Map<String, Object> byId = ShopifyGraphqlQueryBuilder.buildNodesQuery([sourceDefinitionId: ShopifySourceCatalog.SHOPIFY_ORDER_RETURN_REFS])
+        Map<String, Object> viaEvents = ShopifyGraphqlQueryBuilder.buildNodesQuery([
+                sourceDefinitionId: ShopifySourceCatalog.SHOPIFY_ORDER_RETURN_REFS, viaEventSubject: true])
+        String plain = byId.queryDocument as String
+        String doc = viaEvents.queryDocument as String
+
+        assertTrue(doc.contains("nodes(ids: \$ids) {\n    ... on BasicEvent { subject {\n    ... on Order {"), doc)
+        String orderSelection = plain.substring(plain.indexOf("... on Order {"), plain.lastIndexOf("}", plain.lastIndexOf("}") - 1))
+        assertTrue(doc.contains(orderSelection), "the Order selection is the by-id one: ${doc}")
+        assertEquals(byId.variables, viaEvents.variables)
+        assertTrue((viaEvents.operationName as String).endsWith("ByEventSubjects"))
+        assertEquals(doc.count("{"), doc.count("}"), doc)
+    }
+
+    @Test
     void theOrdersBulkContractCarriesSourceNameAndRequiresShippingAdditively() {
         Map<String, Object> orders = ShopifySourceCatalog.getSource(ShopifySourceCatalog.SHOPIFY_ORDERS)
         List<String> bulk = orders.defaultBulkSelectedFieldPaths as List<String>

@@ -1214,31 +1214,52 @@ class ShopifyReturnRefsSupportTests {
                 "the warranty pairing in the verify stage joins OMS OrderItem.externalId on these")
     }
 
-    // --- DAR-BE-085: orders past Shopify's 60-day read limit -------------------------------------
+    // --- DAR-BE-447 (8): orders past Shopify's 60-day read limit are read through their event ----------
 
     /**
-     * The live shape on gorjana 2026-10-19: discovery names order 6872256348291 through return_created +
-     * refund_created events, nodes(ids:) answers null for it (created 2026-06-14, no read_all_orders), and
-     * its return line item still resolves by id to line 15542749593731.
+     * Live shape, gorjana 2026-12-09 (Aditi's yes): nodes(ids:) answers null for order 6872256348291 (created
+     * 2026-06-14, no read_all_orders), while nodes(ids: [its event]) { ... on BasicEvent { subject { <the same Order
+     * selection> } } } answers the whole order; for a readable order the two answers were byte-identical. Its one
+     * refund, 1113522602115, was created the second its refund_created event was.
      */
-    private static Closure unreadableOrderExecutor(List<Map> events, Map<String, String> lineByReturnLineItem,
-                                                   List<String> documents = [], List<Map> lifecycleEvents = [],
-                                                   List<String> queries = [], boolean lifecycleFails = false) {
+    private static Map pastLimitOrder(String orderId = "6872256348291") {
+        return [
+                id              : "gid://shopify/Order/${orderId}".toString(),
+                legacyResourceId: orderId,
+                name            : "#GOR196861210",
+                createdAt       : "2026-06-14T23:49:14Z",
+                cancelledAt     : null,
+                returnStatus    : "RETURNED",
+                refunds         : [[id: "gid://shopify/Refund/1113522602115", createdAt: "2026-10-16T23:34:57Z",
+                                    refundLineItems: [nodes: [[lineItem: [id: "gid://shopify/LineItem/15542749593731"]]]]]],
+                returns         : [nodes: [[id: "gid://shopify/Return/1", status: "CLOSED", createdAt: "2026-10-16T23:34:50Z",
+                                            refunds: [nodes: [[id: "gid://shopify/Refund/1113522602115"]]]]]],
+                fulfillments    : [[fulfillmentLineItems: [nodes: [[quantity: 1, lineItem: [id: "gid://shopify/LineItem/15542749593731"]]]]]],
+        ]
+    }
+
+    private static Map event(String id, String action, String orderId, String createdAt) {
+        return [id: "gid://shopify/BasicEvent/${id}".toString(), createdAt: createdAt, action: action,
+                subjectType: "ORDER", subjectId: "gid://shopify/Order/${orderId}".toString()]
+    }
+
+    /** Discovery answers events; nodes(ids: orders) answers null (past the limit); nodes(ids: events) answers each subject. */
+    private static Closure pastLimitExecutor(List<Map> events, Map<String, Map> subjectByEventId, List<String> documents = [],
+                                             List<List<String>> eventIdsAsked = [], List<Map> configs = []) {
         return { Map cfg, String doc, Map vars, Map opts ->
+            configs.add(cfg)
             if (doc.contains("events(")) {
-                queries.add((String) vars.query)
-                boolean lifecycle = ((String) vars.query).contains("return_canceled")
-                documents.add(lifecycle ? "lifecycleEvents" : "events")
-                if (lifecycle && lifecycleFails) return [ok: false, errors: ["Throttled"]]
-                return [ok: true, data: [events: [nodes: lifecycle ? lifecycleEvents : events,
-                                                  pageInfo: [hasNextPage: false, endCursor: null]]]]
+                documents.add("events")
+                return [ok: true, data: [events: [nodes: events, pageInfo: [hasNextPage: false, endCursor: null]]]]
             }
-            if (doc.contains("ReturnLineItem")) {
-                documents.add("returnLineItems")
+            if (doc.contains("BasicEvent")) {
+                documents.add("eventSubjects")
+                assertTrue(doc.contains("refundLineItems") && doc.contains("fulfillments") && doc.contains("returnStatus"),
+                        "the order is asked for with the readable path's own selection: ${doc}")
+                eventIdsAsked.add((List<String>) vars.ids)
                 return [ok: true, data: [nodes: ((List<String>) vars.ids).collect { String gid ->
-                    String id = gid.substring(gid.lastIndexOf('/') + 1)
-                    lineByReturnLineItem.containsKey(id) ?
-                            [id: gid, fulfillmentLineItem: [lineItem: [id: "gid://shopify/LineItem/${lineByReturnLineItem[id]}".toString()]]] : null
+                    Map subject = subjectByEventId.get(gid.substring(gid.lastIndexOf('/') + 1))
+                    subject == null ? null : [id: gid, subject: subject]
                 }]]
             }
             documents.add("nodes")
@@ -1246,280 +1267,128 @@ class ShopifyReturnRefsSupportTests {
         }
     }
 
-    private static Map event(String id, String action, String orderId, String createdAt, List<String> returnLineItemIds = [],
-                             String returnName = null) {
-        Map e = [id: "gid://shopify/BasicEvent/${id}".toString(), createdAt: createdAt, action: action,
-                 subjectType: "ORDER", subjectId: "gid://shopify/Order/${orderId}".toString()]
-        // Live shapes, gorjana 2026-11-02: return_created and return_canceled list the return line items,
-        // return_closed lists none; every return event names the return in its message.
-        e.arguments = action == "refund_created" ? [[refund_shipping_lines: []]] :
-                returnLineItemIds ? [[return_line_items: returnLineItemIds.collect { [id: it as Long, quantity: 1] }, exchange_line_items: []]] :
-                        []
-        String verb = action.replace("return_", "")
-        e.message = returnName ? "AfterShip Returns ${verb} return ${returnName}.".toString() : "Refund created."
-        return e
-    }
-
-    // --- DAR-BE-179: a rebuilt return's status, from its own lifecycle events ----------------------
-
-    private static Map rebuild(List<Map> events, List<Map> lifecycle, List<String> documents = [], List<String> queries = [],
-                               boolean lifecycleFails = false, Map options = [:]) {
-        Closure executor = unreadableOrderExecutor(events, ["49829642371": "14872976228483", "49143316611": "15542749593731"],
-                documents, lifecycle, queries, lifecycleFails)
-        return ShopifyReturnRefsSupport.extractReturnRefs(authConfig(),
-                "2026-10-29T00:00:00Z", "2026-10-30T00:00:00Z", options, executor)
-    }
-
     @Test
-    void anOpenRebuiltReturnIsInProgressAndIsWrittenWhateverTheFilters() {
-        // Dolls Kill RS_RETURNS_2 2026-10-31: 7327623053569's return was still open. The row carries orderReturnStatus
-        // IN_PROGRESS so Keep can set it aside; the extract itself no longer excludes it.
-        Map result = rebuild(
-                [event("170389095383297", "return_created", "7327623053569", "2026-10-29T07:36:05Z", ["49829642371"])],
-                [], [], [], false, [sourceFilters: KEEP_FILTERS])
-
-        assertEquals(1, result.recordCount, "${result.records}")
-        assertEquals("IN_PROGRESS", ((Map) ((List) result.records)[0]).orderReturnStatus)
-        Map filters = (Map) ((Map) result.requestMetadata).filters
-        assertFalse(filters.containsKey("configuredExclusions"), "${filters}")
-    }
-
-    @Test
-    void aRebuiltRowCarriesTheOrderStatusShopifyWouldShowAndSaysWhereItCameFrom() {
-        Map result = rebuild(
-                [event("1", "return_created", "6872256348291", "2026-10-29T23:34:50Z", ["49143316611"], "#GOR196861210-R1")],
-                [event("2", "return_closed", "6872256348291", "2026-10-29T23:36:07Z", [], "#GOR196861210-R1")])
-
-        assertEquals(1, result.recordCount)
-        Map row = (Map) ((List) result.records)[0]
-        assertEquals("RETURNED", row.orderReturnStatus)
-        assertEquals("events", row.orderReturnStatusSource, "derived, not Shopify's own Order.returnStatus")
-    }
-
-    @Test
-    void theOrderStatusIsTheOrdersAcrossAllItsRebuiltReturns() {
-        // Shopify's rule, matched on 137/137 readable gorjana orders: any OPEN -> IN_PROGRESS, else any
-        // CLOSED -> RETURNED, all CANCELED -> NO_RETURN.
-        Map result = rebuild(
-                [event("1", "return_created", "6659786047619", "2026-10-29T10:00:00Z", ["49143316611"], "#GOR196459679-R2"),
-                 event("2", "return_created", "6659786047619", "2026-10-29T11:00:00Z", ["49829642371"], "#GOR196459679-R3")],
-                [event("3", "return_closed", "6659786047619", "2026-10-29T12:00:00Z", [], "#GOR196459679-R2")])
-
-        List<Map> rows = (List<Map>) result.records
-        assertEquals(2, rows.size())
-        assertTrue(rows.every { it.orderReturnStatus == "IN_PROGRESS" }, "R3 is still open: ${rows}")
-        assertEquals(["CLOSED", "OPEN"], rows.collect { it.returnStatusFromEvents }.sort())
-    }
-
-    @Test
-    void aCanceledSiblingStillCountsTowardTheOrderStatus() {
-        Map result = rebuild(
-                [event("1", "return_created", "6659786047619", "2026-10-29T10:00:00Z", ["49143316611"], "#GOR196459679-R2"),
-                 event("2", "return_created", "6659786047619", "2026-10-29T11:00:00Z", ["49829642371"], "#GOR196459679-R3")],
-                [event("3", "return_canceled", "6659786047619", "2026-10-29T10:10:00Z", ["49143316611"], "#GOR196459679-R2"),
-                 event("4", "return_closed", "6659786047619", "2026-10-29T11:01:00Z", [], "#GOR196459679-R3")])
-
-        List<Map> rows = (List<Map>) result.records
-        assertEquals(1, rows.size(), "the canceled R2 is dropped: ${rows}")
-        assertEquals("RETURNED", rows[0].orderReturnStatus)
-    }
-
-    @Test
-    void aRebuiltReturnLaterCanceledIsDroppedAndCounted() {
-        // gorjana 6457693798531: created 18:09:22, canceled 18:19:34 — reported missing-in-OMS until now.
-        Map result = rebuild(
-                [event("303177640607875", "return_created", "6457693798531", "2026-10-29T18:09:22Z", ["49829642371"], "#GOR195817958-R1")],
-                [event("303177900000000", "return_canceled", "6457693798531", "2026-10-29T18:19:34Z", ["49829642371"], "#GOR195817958-R1")])
-
-        assertEquals(0, result.recordCount, "a canceled return never reaches OMS: ${result.records}")
-        Map filters = (Map) ((Map) result.requestMetadata).filters
-        assertEquals(1, filters.unreadableOrderCanceledReturnsSuppressed)
-        assertEquals(0, filters.unreadableOrderReturnRows)
-    }
-
-    @Test
-    void aCancelAfterTheWindowStillCountsBecauseTheLifecycleScanRunsToNow() {
-        List<String> queries = []
-        Map result = rebuild(
-                [event("1", "return_created", "6457693798531", "2026-10-29T23:58:00Z", ["49829642371"], "#GOR195817958-R1")],
-                [event("2", "return_canceled", "6457693798531", "2026-10-30T00:08:00Z", ["49829642371"], "#GOR195817958-R1")],
-                [], queries)
-
-        assertEquals(0, result.recordCount)
-        String lifecycleQuery = queries.find { it.contains("return_canceled") }
-        assertTrue(lifecycleQuery.contains("created_at:>='2026-10-29T23:58:00Z'"), lifecycleQuery)
-        assertFalse(lifecycleQuery.contains("created_at:<"), "no upper bound: status as of now: ${lifecycleQuery}")
-    }
-
-    @Test
-    void aRebuiltReturnClosedIsKeptWithItsStatusMatchedByNameAlone() {
-        // 6872256348291 (DAR-BE-085): closed and refunded, really missing in HotWax. return_closed lists no
-        // line items, so only the name links it. CLOSED is NOT suppressed here: the refund is unreadable,
-        // so this row is the return's only representation.
-        Map result = rebuild(
-                [event("301523693011075", "return_created", "6872256348291", "2026-10-29T23:34:50Z", ["49143316611"], "#GOR196861210-R1")],
-                [event("301523700000000", "return_closed", "6872256348291", "2026-10-29T23:36:07Z", [], "#GOR196861210-R1")])
-
-        assertEquals(1, result.recordCount)
-        Map row = (Map) ((List) result.records)[0]
-        assertEquals("CLOSED", row.returnStatusFromEvents)
-        assertEquals("15542749593731", row.lineIds)
-    }
-
-    @Test
-    void aRebuiltReturnWithNoLaterEventIsOpen() {
-        Map result = rebuild(
-                [event("1", "return_created", "6457693798531", "2026-10-29T18:09:22Z", ["49829642371"], "#GOR195817958-R1")], [])
-
-        assertEquals("OPEN", ((Map) ((List) result.records)[0]).returnStatusFromEvents)
-        assertEquals(0, ((Map) ((Map) result.requestMetadata).filters).unreadableOrderCanceledReturnsSuppressed)
-    }
-
-    @Test
-    void anotherReturnsCancelOnTheSameOrderDoesNotDropThisOne() {
-        // 6659786047619: R2 canceled, R3 closed. Neither name nor line overlaps between them.
-        Map result = rebuild(
-                [event("1", "return_created", "6659786047619", "2026-10-29T21:20:59Z", ["49143316611"], "#GOR196459679-R3")],
-                [event("2", "return_canceled", "6659786047619", "2026-10-29T21:30:00Z", ["49782161539"], "#GOR196459679-R2")])
-
-        assertEquals(1, result.recordCount)
-        assertEquals("OPEN", ((Map) ((List) result.records)[0]).returnStatusFromEvents)
-    }
-
-    @Test
-    void aCanceledThenReopenedReturnIsKeptAsOpen() {
-        Map result = rebuild(
-                [event("1", "return_created", "6457693798531", "2026-10-29T10:00:00Z", ["49829642371"], "#GOR195817958-R1")],
-                [event("3", "return_reopened", "6457693798531", "2026-10-29T12:00:00Z", [], "#GOR195817958-R1"),
-                 event("2", "return_canceled", "6457693798531", "2026-10-29T11:00:00Z", ["49829642371"], "#GOR195817958-R1")])
-
-        assertEquals(1, result.recordCount, "the LAST event decides, by createdAt, not by arrival order")
-        assertEquals("OPEN", ((Map) ((List) result.records)[0]).returnStatusFromEvents)
-    }
-
-    @Test
-    void aLifecycleEventBeforeTheReturnWasCreatedIsIgnored() {
-        // A reused line on an earlier, already-canceled return must not cancel the new one.
-        Map result = rebuild(
-                [event("1", "return_created", "6457693798531", "2026-10-29T12:00:00Z", ["49829642371"], "#GOR195817958-R2")],
-                [event("2", "return_canceled", "6457693798531", "2026-10-29T11:00:00Z", ["49829642371"], "#GOR195817958-R1")])
-
-        assertEquals(1, result.recordCount)
-    }
-
-    @Test
-    void aFailedLifecycleScanKeepsEveryRowAndSaysSo() {
-        Map result = rebuild(
-                [event("1", "return_created", "6457693798531", "2026-10-29T18:09:22Z", ["49829642371"], "#GOR195817958-R1")],
-                [], [], [], true)
-
-        assertEquals([], result.errors, "status is enrichment: its failure must not fail the extract")
-        assertEquals(1, result.recordCount, "fail safe: unknown status keeps the row reported")
-        Map row = (Map) ((List) result.records)[0]
-        assertFalse(row.containsKey("returnStatusFromEvents"), "unknown, not OPEN")
-        assertFalse(row.containsKey("orderReturnStatus"), "unknown: absent, as before DAR-BE-179")
-        assertTrue(((List) result.warnings).any { it.toString().contains("return status") }, "${result.warnings}")
-    }
-
-    @Test
-    void noLifecycleScanRunsWhenNothingWasRebuilt() {
+    void anOrderPastTheReadLimitIsReadThroughItsEventAndJudgedLikeAnyOrder() {
         List<String> documents = []
-        Closure executor = unreadableOrderExecutor([event("401", "refund_created", "6000000000001", "2026-10-16T10:00:00Z")],
-                [:], documents)
-        ShopifyReturnRefsSupport.extractReturnRefs(authConfig(), "2026-10-16T00:00:00Z", "2026-10-17T00:00:00Z", [:], executor)
-
-        assertFalse(documents.contains("lifecycleEvents"), "${documents}")
-    }
-
-    @Test
-    void returnNamesAreReadFromEveryLiveMessageShape() {
-        // gorjana (AfterShip) and Dolls Kill (AfterShip for TikTok, Cavalry, Shopify's own wording), 2026-11-02.
-        assertEquals("#GOR196861210-R1", ShopifyReturnRefsSupport.returnName("AfterShip Returns created return #GOR196861210-R1."))
-        assertEquals("#GOR19495-20010-R1", ShopifyReturnRefsSupport.returnName("AfterShip Returns canceled return #GOR19495-20010-R1."))
-        assertEquals("DK577640022111326495-R1", ShopifyReturnRefsSupport.returnName("AfterShip for TikTok created return DK577640022111326495-R1."))
-        assertEquals("DK4867492-R1", ShopifyReturnRefsSupport.returnName("Cavalry closed return DK4867492-R1."))
-        assertEquals("DK5129406-R1", ShopifyReturnRefsSupport.returnName("Return DK5129406-R1 was closed."))
-        assertEquals("DK5129406-R1", ShopifyReturnRefsSupport.returnName("A staff member processed 2 items from return DK5129406-R1."))
-        assertNull(ShopifyReturnRefsSupport.returnName("A refund was created."))
-        assertNull(ShopifyReturnRefsSupport.returnName(null))
-    }
-
-    @Test
-    void aDollsKillCloseWithNoLineItemsMatchesByItsUnprefixedName() {
-        Map created = event("1", "return_created", "7327623053569", "2026-10-29T07:36:05Z", ["49829642371"])
-        created.message = "AfterShip for TikTok created return DK5129406-R1."
-        Map closed = event("2", "return_closed", "7327623053569", "2026-10-29T09:00:00Z", [])
-        closed.message = "Return DK5129406-R1 was closed."
-
-        assertEquals("CLOSED", ((Map) ((List) rebuild([created], [closed]).records)[0]).returnStatusFromEvents)
-    }
-
-    @Test
-    void theReturnNameIsReadThroughALinkInTheMessage() {
-        Map created = event("1", "return_created", "6322769625219", "2026-10-29T19:13:34Z", ["49829642371"])
-        created.message = 'AfterShip Returns created return <a href="https://x.myshopify.com/admin/orders/1/returns/2">#GOR195405111-R1</a>.'
-        Map closed = event("2", "return_closed", "6322769625219", "2026-10-29T19:14:07Z", [])
-        closed.message = 'AfterShip Returns closed return <a href="https://x.myshopify.com/admin/orders/1/returns/2">#GOR195405111-R1</a>.'
-
-        Map result = rebuild([created], [closed])
-
-        assertEquals("CLOSED", ((Map) ((List) result.records)[0]).returnStatusFromEvents)
-    }
-
-    @Test
-    void aReturnOnAnOrderShopifyWillNotReturnIsRebuiltFromItsEventInsteadOfDropped() {
-        List<String> documents = []
-        Closure executor = unreadableOrderExecutor([
-                event("301523693011075", "return_created", "6872256348291", "2026-10-16T23:34:50Z", ["49143316611"]),
+        List<List<String>> asked = []
+        Closure executor = pastLimitExecutor([
+                event("301523693011075", "return_created", "6872256348291", "2026-10-16T23:34:50Z"),
                 event("301523699335299", "refund_created", "6872256348291", "2026-10-16T23:34:57Z"),
-        ], ["49143316611": "15542749593731"], documents)
+        ], ["301523693011075": pastLimitOrder()], documents, asked)
 
         Map result = ShopifyReturnRefsSupport.extractReturnRefs(authConfig(),
                 "2026-10-16T00:00:00Z", "2026-10-17T00:00:00Z", [:], executor)
 
-        assertEquals(["events", "nodes", "returnLineItems", "lifecycleEvents"], documents)
-        assertEquals(1, result.recordCount, "one RETURN row per return_created event: ${result.records}")
+        assertEquals([], result.errors)
+        assertEquals(["events", "nodes", "eventSubjects"], documents)
+        assertEquals([["gid://shopify/BasicEvent/301523693011075"]], asked, "one event per order, its first")
+        assertEquals(1, result.recordCount, "the refunded return is represented by its refund, as on any order: ${result.records}")
         Map row = (Map) ((List) result.records)[0]
-        assertEquals("301523693011075", row.refundOrReturnId, "keyed by the event: no refund or return id is reachable")
-        assertEquals("RETURN", row.refundOrReturnType)
+        assertEquals("1113522602115", row.refundOrReturnId, "keyed by the refund's own id")
+        assertEquals("REFUND", row.refundOrReturnType)
         assertEquals("6872256348291", row.orderId)
-        assertEquals("2026-10-16T23:34:50Z", row.createdAt)
+        assertEquals("2026-10-16T23:34:57Z", row.createdAt)
         assertEquals("15542749593731", row.lineIds)
-        assertEquals(false, row.orderReadable)
-        assertFalse(row.containsKey("orderCancelledAt"),
-                "unknown, not 'not cancelled': absent keeps the cancellation fallback lookup in play")
+        assertEquals(Boolean.TRUE, row.refundLineEverFulfilled)
+        assertEquals("RETURNED", row.orderReturnStatus)
+        assertTrue(row.containsKey("orderCancelledAt") && row.orderCancelledAt == null, "known not cancelled, as on any order")
+        assertFalse(row.containsKey("orderReadable"))
         Map filters = (Map) ((Map) result.requestMetadata).filters
         assertEquals(1, filters.unreadableOrderCount)
-        assertEquals(1, filters.unreadableOrderReturnRows)
-        assertEquals(0, filters.unreadableOrderRefundOnlyCount)
-        assertTrue(((List) result.warnings).any { it.toString().contains("60-day order read limit") }, "${result.warnings}")
+        assertEquals(1, filters.serverReportedOrderCount)
+        assertEquals(1, filters.refundedReturnsRepresentedByRefund)
+        assertEquals([], result.warnings)
     }
 
-    /**
-     * OC128 (I3 conservation): every in-window refund event on an order past the read limit is counted, the ones beside a
-     * rebuilt return too, and an event with no parseable createdAt is kept with the readable path's warning, not dropped.
-     */
     @Test
-    void everyUncheckedRefundOnAnUnreadableOrderIsCountedAndNoEventIsDroppedSilently() {
-        Closure executor = unreadableOrderExecutor([
-                event("501", "return_created", "6000000000002", "2026-10-16T09:00:00Z", ["49829642371"], "#R1"),
-                event("502", "refund_created", "6000000000002", "2026-10-16T10:00:00Z"),   // beside a rebuilt return
-                event("503", "refund_created", "6000000000003", "2026-10-16T11:00:00Z"),   // refund-only order
-                event("504", "return_created", "6000000000004", "not a time", ["49143316611"], "#R2"),
-        ], ["49829642371": "14872976228483", "49143316611": "15542749593731"])
+    void anOrderPastTheReadLimitWithOnlyARefundIsJudged() {
+        Map order = pastLimitOrder("6000000000001")
+        order.returns = [nodes: []]
+        Closure executor = pastLimitExecutor([event("401", "refund_created", "6000000000001", "2026-10-16T23:34:57Z")],
+                ["401": order])
 
         Map result = ShopifyReturnRefsSupport.extractReturnRefs(authConfig(),
                 "2026-10-16T00:00:00Z", "2026-10-17T00:00:00Z", [:], executor)
 
-        Map filters = (Map) ((Map) result.requestMetadata).filters
-        assertEquals(2, filters.unreadableOrderRefundEventsUnchecked, filters.toString())
-        assertEquals(1, filters.unreadableOrderRefundOnlyCount)
-        assertEquals(["501", "504"], ((List) result.records).collect { ((Map) it).refundOrReturnId }.sort(),
-                "the event with no parseable createdAt is kept, as on the readable path")
-        assertTrue(((List) result.warnings).any { it.toString().contains("Order 6000000000004 event 504 has no parseable createdAt") },
-                result.warnings.toString())
-        assertTrue(((List) result.warnings).any { it.toString().contains("1 refund(s) on them were not checked") },
-                result.warnings.toString())
+        assertEquals([], result.errors)
+        assertEquals(["1113522602115"], ((List) result.records).collect { ((Map) it).refundOrReturnId })
+        assertEquals("6000000000001", ((Map) ((List) result.records)[0]).orderId)
+    }
+
+    @Test
+    void readableAndPastLimitOrdersAreJudgedTogetherEachOnItsOwnLists() {
+        List<List<String>> asked = []
+        Map readable = orderNode("333", ["gid://shopify/Refund/9"], [], "2026-10-01T00:00:00Z", "2026-10-16T12:00:00Z", "2026-10-16T12:00:00Z")
+        Closure executor = { Map cfg, String doc, Map vars, Map opts ->
+            if (doc.contains("events(")) {
+                return [ok: true, data: [events: [nodes: [event("1", "refund_created", "333", "2026-10-16T12:00:00Z"),
+                                                          event("2", "refund_created", "6872256348291", "2026-10-16T23:34:57Z"),
+                                                          event("3", "refund_created", "6000000000005", "2026-10-16T23:34:57Z")],
+                                                  pageInfo: [hasNextPage: false, endCursor: null]]]]
+            }
+            if (doc.contains("BasicEvent")) {
+                asked.add((List<String>) vars.ids)
+                return [ok: true, data: [nodes: [[subject: pastLimitOrder()], [subject: pastLimitOrder("6000000000005")]]]]
+            }
+            return [ok: true, data: [nodes: ((List<String>) vars.ids).collect { it.endsWith("/333") ? readable : null }]]
+        }
+
+        Map result = ShopifyReturnRefsSupport.extractReturnRefs(authConfig(),
+                "2026-10-16T00:00:00Z", "2026-10-17T00:00:00Z", [:], executor)
+
+        assertEquals([], result.errors)
+        assertEquals([["gid://shopify/BasicEvent/2", "gid://shopify/BasicEvent/3"]], asked)
+        assertEquals(["333", "6000000000005", "6872256348291"], ((List) result.records).collect { ((Map) it).orderId }.sort())
+        assertEquals(3, ((Map) ((Map) result.requestMetadata).filters).serverReportedOrderCount)
+        assertEquals(2, ((Map) ((Map) result.requestMetadata).filters).unreadableOrderCount)
+    }
+
+    /** Nothing left unchecked (DAR-BE-447): an order its event cannot reach fails the read; it is never passed over. */
+    @Test
+    void anOrderItsEventCannotReachFailsTheReadAndIsNamed() {
+        Closure executor = pastLimitExecutor([event("401", "refund_created", "6000000000001", "2026-10-16T10:00:00Z")], [:])
+
+        Map result = ShopifyReturnRefsSupport.extractReturnRefs(authConfig(),
+                "2026-10-16T00:00:00Z", "2026-10-17T00:00:00Z", [:], executor)
+
+        assertEquals([], result.records)
+        assertEquals(false, result.dataAvailable)
+        assertTrue(((List) result.errors).any { it.toString().contains("6000000000001") && it.toString().contains("not checked") },
+                result.errors.toString())
+    }
+
+    /** The tenant scope holds: only the order the event names is judged, and every read goes out on the tenant's own config. */
+    @Test
+    void anEventThatAnswersWithAnotherOrderFailsTheReadAndEveryReadUsesTheTenantsConfig() {
+        List<Map> configs = []
+        Map auth = authConfig()
+        Closure executor = pastLimitExecutor([event("401", "refund_created", "6000000000001", "2026-10-16T10:00:00Z")],
+                ["401": pastLimitOrder("6000000000009")], [], [], configs)
+
+        Map result = ShopifyReturnRefsSupport.extractReturnRefs(auth, "2026-10-16T00:00:00Z", "2026-10-17T00:00:00Z", [:], executor)
+
+        assertEquals([], result.records)
+        assertTrue(((List) result.errors).any { it.toString().contains("6000000000001") && it.toString().contains("6000000000009") },
+                result.errors.toString())
+        assertTrue(configs.size() >= 3 && configs.every { it.is(auth) }, "every read is the tenant's own: ${configs.size()}")
+    }
+
+    @Test
+    void aFailedEventSubjectReadFailsTheRead() {
+        Closure executor = { Map cfg, String doc, Map vars, Map opts ->
+            if (doc.contains("events(")) {
+                return [ok: true, data: [events: [nodes: [event("401", "refund_created", "6000000000001", "2026-10-16T10:00:00Z")],
+                                                  pageInfo: [hasNextPage: false, endCursor: null]]]]
+            }
+            if (doc.contains("BasicEvent")) return [ok: false, errors: ["Throttled"]]
+            return [ok: true, data: [nodes: [null]]]
+        }
+
+        Map result = ShopifyReturnRefsSupport.extractReturnRefs(authConfig(),
+                "2026-10-16T00:00:00Z", "2026-10-17T00:00:00Z", [:], executor)
+
+        assertEquals([], result.records)
+        assertTrue(((List) result.errors).any { it.toString().contains("Throttled") }, result.errors.toString())
     }
 
     /** OC126 (I4): Shopify saying "more pages" with no cursor fails the read; it never passes as the whole window. */
@@ -1543,44 +1412,11 @@ class ShopifyReturnRefsSupportTests {
     }
 
     @Test
-    void anUnreadableOrderWithOnlyARefundIsCountedAndNamedRatherThanSilentlySkipped() {
-        Closure executor = unreadableOrderExecutor([
-                event("401", "refund_created", "6000000000001", "2026-10-16T10:00:00Z"),
-        ], [:])
-
-        Map result = ShopifyReturnRefsSupport.extractReturnRefs(authConfig(),
-                "2026-10-16T00:00:00Z", "2026-10-17T00:00:00Z", [:], executor)
-
-        assertEquals(0, result.recordCount)
-        Map filters = (Map) ((Map) result.requestMetadata).filters
-        assertEquals(1, filters.unreadableOrderCount)
-        assertEquals(1, filters.unreadableOrderRefundOnlyCount)
-        assertTrue(((List) result.warnings).any { it.toString().contains("6000000000001") },
-                "the order must be named so someone can look: ${result.warnings}")
-    }
-
-    @Test
-    void anOutOfWindowReturnEventOnAnUnreadableOrderIsNotRebuilt() {
-        // Discovery is windowed already; this guards the rebuild's own window, which must match inWindow's.
-        Closure executor = unreadableOrderExecutor([
-                event("501", "return_created", "6000000000002", "2026-10-17T00:00:00Z", ["1"]),
-        ], ["1": "2"])
-
-        Map result = ShopifyReturnRefsSupport.extractReturnRefs(authConfig(),
-                "2026-10-16T00:00:00Z", "2026-10-17T00:00:00Z", [:], executor)
-
-        assertEquals(0, result.recordCount, "windowEnd is exclusive")
-    }
-
-    @Test
-    void theUnreadableCountsAreAlwaysPresentEvenWhenEveryOrderWasReadable() {
+    void theUnreadableCountIsAlwaysPresentEvenWhenEveryOrderWasReadable() {
         Map result = extractOne(orderNode("333", ["gid://shopify/Refund/1"], []))
 
         Map filters = (Map) ((Map) result.requestMetadata).filters
         assertEquals(0, filters.unreadableOrderCount)
-        assertEquals(0, filters.unreadableOrderReturnRows)
-        assertEquals(0, filters.unreadableOrderRefundOnlyCount)
-        assertEquals(0, filters.unreadableOrderCanceledReturnsSuppressed)
         assertEquals([], result.warnings)
     }
 }

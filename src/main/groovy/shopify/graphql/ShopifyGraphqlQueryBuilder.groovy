@@ -289,9 +289,12 @@ class ShopifyGraphqlQueryBuilder {
 
         Map<String, Object> connectionPageSizes = resolveConnectionPageSizes(fieldsByPath, selectedFieldPaths, requirements?.connectionPageSizes as Map)
         Map<String, Map> selectionTree = buildSelectionTree(fieldsByPath, selectedFieldPaths)
-        String operationName = "${operationNameFor(source.sourceDefinitionId as String)}ByIds"
+        // viaEventSubject (DAR-BE-447 (8)): ids name events, and each event's subject is read with the same selection.
+        // Shopify answers nodes(ids: [order]) with null past its 60-day read limit, but not the subject of the order's event.
+        boolean viaEventSubject = requirements?.viaEventSubject == true
+        String operationName = "${operationNameFor(source.sourceDefinitionId as String)}${viaEventSubject ? 'ByEventSubjects' : 'ByIds'}"
         String queryDocument = renderNodesQueryDocument(source, nodeType, selectionTree, operationName,
-                connectionPageSizes.keySet() as Set<String>)
+                connectionPageSizes.keySet() as Set<String>, viaEventSubject)
 
         Map<String, Object> variables = [:]
         connectionPageSizes.each { String key, Object value -> variables[key] = value }
@@ -306,17 +309,20 @@ class ShopifyGraphqlQueryBuilder {
     }
 
     private static String renderNodesQueryDocument(Map<String, Object> source, String nodeType,
-            Map<String, Map> selectionTree, String operationName, Set<String> connectionPageSizeVariables) {
+            Map<String, Map> selectionTree, String operationName, Set<String> connectionPageSizeVariables,
+            boolean viaEventSubject = false) {
         List<String> variableDefinitions = ["\$ids: [ID!]!"]
         connectionPageSizeVariables.sort().each { String variableName ->
             variableDefinitions.add("\$${variableName}: Int!")
         }
         String nodeSelections = renderSelectionTree(selectionTree, 4, connectionPageSizeVariables)
+        String typed = """    ... on ${nodeType} {
+${nodeSelections}
+    }"""
+        if (viaEventSubject) typed = "    ... on BasicEvent { subject {\n${typed}\n    } }"
         return """query ${operationName}(${variableDefinitions.join(', ')}) {
   nodes(ids: \$ids) {
-    ... on ${nodeType} {
-${nodeSelections}
-    }
+${typed}
   }
 }"""
     }

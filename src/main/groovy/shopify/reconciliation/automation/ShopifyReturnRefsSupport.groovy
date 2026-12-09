@@ -122,71 +122,27 @@ class ShopifyReturnRefsSupport {
     static final int EVENT_RETENTION_DAYS = 365
     private static final long EVENT_RETENTION_MILLIS = EVENT_RETENTION_DAYS * 86_400_000L
 
-    // id, createdAt and arguments are read only for orders Shopify will not return (UNREADABLE ORDERS
-    // below): arguments is where return_created lists its return line items.
+    // The event's own id is kept for orders Shopify will not return by id (PAST THE READ LIMIT below).
     private static final String EVENTS_DOCUMENT = '''query DarpanShopifyReturnEventDiscovery($first: Int!, $after: String, $query: String) {
   events(first: $first, after: $after, query: $query, sortKey: CREATED_AT) {
     pageInfo { hasNextPage endCursor }
-    nodes { id createdAt message ... on BasicEvent { action subjectId subjectType arguments } }
+    nodes { id ... on BasicEvent { subjectId } }
   }
 }'''
 
     /**
-     * UNREADABLE ORDERS (DAR-BE-085). Without read_all_orders, Shopify answers nodes(ids:) with null for
-     * an order created more than 60 days ago, while its return events stay discoverable. Live on gorjana
-     * 2026-10-19: order 6872256348291 (created 2026-06-14) had return_created + refund_created on
-     * 2026-10-16, OMS had no return for it, and the run reported nothing because the null node was
-     * skipped. A ReturnLineItem resolves by id even on such an order, and return_created's arguments list
-     * them, so the return is rebuilt from its event: one RETURN row per event, its order lines resolved
-     * here. No refund or return id is reachable (refund_created carries none), so the row is keyed by the
-     * event id and marked orderReadable=false; the verify stage pairs it with OMS by order + line.
+     * PAST THE READ LIMIT (DAR-BE-447 (8), Aditi 2026-12-09). Without read_all_orders, Shopify answers nodes(ids:) with
+     * null for an order created more than 60 days ago, while its return and refund events stay discoverable. The order
+     * is read through one of those events instead: nodes(ids: [event]) { ... on BasicEvent { subject { <the same Order
+     * selection> } } }, and judged exactly like any order (its lists read whole, then toRecords). Live on gorjana
+     * 2026-12-09: order 6872256348291 (created 2026-06-14) came back whole that way while nodes(ids:) gave null, and
+     * for a readable order the two answers were byte-identical. This replaced DAR-BE-085's rebuild of a RETURN row
+     * from return_created (keyed by the event, paired by order + line) and DAR-BE-179's status from lifecycle
+     * events, and it checks the refunds those left unchecked. An order its event does not answer fails the read.
      */
-    static final String ORDER_READABLE_FIELD = "orderReadable"
-    /** Comma-joined Shopify order line ids an event touched, for order + line pairing. */
-    static final String LINE_IDS_FIELD = "lineIds"
-    static final String ACTION_RETURN_CREATED = "return_created"
-    static final String ACTION_REFUND_CREATED = "refund_created"
     static final String UNREADABLE_ORDER_COUNT_KEY = "unreadableOrderCount"
-    static final String UNREADABLE_RETURN_ROWS_KEY = "unreadableOrderReturnRows"
-    static final String UNREADABLE_REFUND_ONLY_KEY = "unreadableOrderRefundOnlyCount"
-    /**
-     * DAR-OPS-029 S42a (OC128): in-window refund events on orders past the read limit, every one of them, which Shopify
-     * does not expose and this extract therefore never checks (refund-only orders and orders rebuilt from a return alike).
-     */
-    static final String UNREADABLE_REFUND_EVENTS_UNCHECKED_KEY = "unreadableOrderRefundEventsUnchecked"
-
-    /**
-     * A REBUILT RETURN'S STATUS (DAR-BE-179). Order and Return are both unreadable past the 60-day limit,
-     * but the return's lifecycle events are not (retention ~90 days). Live on gorjana 2026-11-02: the last
-     * return event named for a return matched its Return.status on 138 of 138 readable returns
-     * (return_closed -> CLOSED, return_canceled -> CANCELED), and all 9 rebuilt rows left open in the
-     * last 12 daily runs were returns canceled ~10 minutes after creation: permanent missing-in-OMS noise.
-     * So when rows were rebuilt, one more scan reads these actions from the earliest rebuilt return to
-     * NOW (a cancel after windowEnd still counts), and a return is matched by its name in the event
-     * message, else by a shared return line item (return_closed lists none; return_canceled does).
-     *   - last event return_canceled -> the row is dropped and counted (CANCELED returns never reach OMS);
-     *   - otherwise the row carries returnStatusFromEvents: CLOSED, or OPEN (created or reopened).
-     * CLOSED is NOT suppressed here, unlike CLOSED-unrefunded on a readable order: the refund is
-     * unreadable, so this row is the return's only representation (6872256348291 was closed, refunded
-     * and really missing in HotWax). A failed scan leaves every row in place without the field.
-     */
-    static final String LIFECYCLE_ACTIONS = "action:return_closed OR action:return_canceled OR action:return_reopened"
-    static final String ACTION_RETURN_CLOSED = "return_closed"
-    static final String ACTION_RETURN_CANCELED = "return_canceled"
-    static final String ACTION_RETURN_REOPENED = "return_reopened"
-    static final String RETURN_STATUS_FROM_EVENTS_FIELD = "returnStatusFromEvents"
-    static final String UNREADABLE_CANCELED_KEY = "unreadableOrderCanceledReturnsSuppressed"
-    /**
-     * The return's name in an event message: "return" then a token ending -R<n>, with or without "#".
-     * Live shapes 2026-11-02: "created return #GOR196861210-R1." (gorjana), "created return
-     * DK577640022111326495-R1." / "Return DK5129406-R1 was closed." (Dolls Kill). The name may sit
-     * inside a link, so tags are stripped first.
-     */
-    private static final Pattern RETURN_NAME_IN_MESSAGE = Pattern.compile(/(?i)\breturn\s+(#?[A-Za-z0-9][\w-]*-R\d+)\b/)
-    private static final int MAX_LISTED_ORDER_IDS = 20
-    private static final String RETURN_LINE_ITEMS_DOCUMENT = '''query DarpanShopifyReturnLineItems($ids: [ID!]!) {
-  nodes(ids: $ids) { id ... on ReturnLineItem { fulfillmentLineItem { lineItem { id } } } }
-}'''
+    /** Comma-joined Shopify order line ids a refund touched, for order + line pairing (DAR-BE-086). */
+    static final String LINE_IDS_FIELD = "lineIds"
 
     /** Mirrors CompareDatasetSupport.applyIdNormalizer's SHOPIFY_GID_TAIL so both sides agree. */
     static String bareId(Object rawId) {
@@ -325,6 +281,21 @@ class ShopifyReturnRefsSupport {
                 fulfillmentLineItems: normalizeInt(byIdVariables.get("fulfillmentLineItemsFirst"), DEFAULT_CONNECTION_PAGE_SIZE),
         ]
 
+        // One order, judged: its lists read whole (DAR-BE-447 (5)), then its records. False when it could not be read whole.
+        List<Map<String, Object>> judged = []
+        Closure<Boolean> judge = { Map node ->
+            judged = []
+            if (errors) return false
+            String unread = readWhole(exec, authConfig, options, node, refundsFirstEffective, returnsFirstEffective, lineFirsts)
+            if (unread) {
+                errors.add(unread)
+                return false
+            }
+            ordersProcessed++
+            judged = toRecords(node, netFloorMillis, windowEndMillis, warnings, suppressionCounters)
+            return true
+        }
+
         String windowEndIso = Instant.ofEpochMilli(windowEndMillis).toString()
         Map<String, Object> discovery = discoverOrderIds(authConfig, netFloorIso, windowEndIso, exec, options, warnings)
         if (discovery.get("ok") != true) {
@@ -332,10 +303,8 @@ class ShopifyReturnRefsSupport {
                     .collect { normalize(it) }.findAll { it })
         }
         List<String> discoveredOrderIds = (List<String>) (discovery.get("orderIds") ?: [])
-        Map<String, List<Map<String, Object>>> eventsByOrderId =
-                (Map<String, List<Map<String, Object>>>) (discovery.get("eventsByOrderId") ?: [:])
+        Map<String, String> eventIdByOrderId = (Map<String, String>) (discovery.get("eventIdByOrderId") ?: [:])
         List<String> unreadableOrderIds = []
-        Map<String, Integer> unreadableCounts = [rows: 0, refundOnly: 0, canceled: 0, refundEventsUnchecked: 0]
 
         if (!errors) {
             discoveredOrderIds.collate(MAX_IDS_PER_NODES_CALL).each { List<String> idChunk ->
@@ -346,34 +315,26 @@ class ShopifyReturnRefsSupport {
                         "Shopify return-refs by-id fetch failed.", "Shopify return-refs response had no nodes list.")
                 if (rawNodes == null) return
                 rawNodes.eachWithIndex { Object rawNode, int index ->
-                    // nodes(ids:) answers null for an order older than Shopify's 60-day read limit (no
-                    // read_all_orders) even though its return events were discovered. Recorded, never
-                    // skipped silently: see UNREADABLE ORDERS.
+                    // nodes(ids:) answers null for an order past Shopify's 60-day read limit (no read_all_orders):
+                    // it is read through its event below (PAST THE READ LIMIT).
                     if (!(rawNode instanceof Map)) {
                         if (index < idChunk.size()) unreadableOrderIds.add(idChunk[index])
                         return
                     }
-                    if (errors) return
-                    // DAR-BE-447 (5): the order's lists are read whole before it is judged, so it is judged on all of them.
-                    String unread = readWhole(exec, authConfig, options, (Map) rawNode, refundsFirstEffective,
-                            returnsFirstEffective, lineFirsts)
-                    if (unread) {
-                        errors.add(unread)
-                        return
-                    }
-                    ordersProcessed++
-                    toRecords((Map) rawNode, netFloorMillis, windowEndMillis, warnings, suppressionCounters).each { Map<String, Object> record ->
-                        records.add(record)
-                    }
+                    if (judge((Map) rawNode)) records.addAll(judged)
                 }
             }
         }
 
         if (!errors && unreadableOrderIds) {
-            List<Map<String, Object>> rebuilt = rebuildUnreadableOrderReturns(authConfig, unreadableOrderIds, eventsByOrderId,
-                    netFloorMillis, windowEndMillis, exec, options, warnings, errors, unreadableCounts)
-            rebuilt.each { Map<String, Object> record ->
-                records.add(record)
+            Map<String, Object> viaEvents = ShopifyGraphqlQueryBuilder.buildNodesQuery([
+                    sourceDefinitionId : ShopifySourceCatalog.SHOPIFY_ORDER_RETURN_REFS,
+                    connectionPageSizes: requestedConnectionPageSizes,
+                    viaEventSubject    : true,
+            ])
+            readThroughEvents(authConfig, (String) viaEvents.queryDocument, (Map<String, Object>) viaEvents.variables,
+                    unreadableOrderIds, eventIdByOrderId, exec, options, errors).each { Map node ->
+                if (judge(node)) records.addAll(judged)
             }
         }
 
@@ -391,12 +352,8 @@ class ShopifyReturnRefsSupport {
                 (CLOSED_UNREFUNDED_SUPPRESSED_KEY):
                         normalizeInt(suppressionCounters.get(CLOSED_UNREFUNDED_SUPPRESSED_KEY), 0),
                 (REFUNDED_RETURNS_KEY)            : normalizeInt(suppressionCounters.get(REFUNDED_RETURNS_KEY), 0),
-                // ALWAYS present, zero included, for the same reason: see UNREADABLE ORDERS.
+                // ALWAYS present, zero included, for the same reason: orders read through their event (PAST THE READ LIMIT).
                 (UNREADABLE_ORDER_COUNT_KEY): unreadableOrderIds.size(),
-                (UNREADABLE_RETURN_ROWS_KEY): unreadableCounts.rows,
-                (UNREADABLE_REFUND_ONLY_KEY): unreadableCounts.refundOnly,
-                (UNREADABLE_CANCELED_KEY)   : unreadableCounts.canceled,
-                (UNREADABLE_REFUND_EVENTS_UNCHECKED_KEY): unreadableCounts.refundEventsUnchecked,
         ] as Map<String, Object>
         return [
                 records        : records,
@@ -600,19 +557,17 @@ class ShopifyReturnRefsSupport {
     private static Map<String, Object> discoverOrderIds(Map authConfig, String floorIso, String windowEndIso,
                                                         Closure exec, Map options, List<String> warnings) {
         return scanEvents(authConfig, ("subject_type:Order AND (" + DISCOVERY_ACTIONS + ") " +
-                "AND created_at:>='" + floorIso + "' AND created_at:<'" + windowEndIso + "'").toString(), exec, options, warnings)
+                "AND created_at:>='" + floorIso + "' AND created_at:<'" + windowEndIso + "'").toString(), exec, options)
     }
 
-    /** Pages events(query:) to the end; one entry per event, grouped by order, ids in first-seen order. */
-    private static Map<String, Object> scanEvents(Map authConfig, String searchQuery,
-                                                  Closure exec, Map options, List<String> warnings) {
-        Set<String> orderIds = new LinkedHashSet<String>()
-        Map<String, List<Map<String, Object>>> eventsByOrderId = [:]
+    /** Pages events(query:) to the end: the orders, in first-seen order, and each order's first event id. */
+    private static Map<String, Object> scanEvents(Map authConfig, String searchQuery, Closure exec, Map options) {
+        Map<String, String> eventIdByOrderId = new LinkedHashMap<String, String>()
         String cursor = null
         int pageCount = 0
         while (true) {
             // DAR-OPS-029 S42a (OC126): a scan that cannot finish fails; a partial event list must never read as the
-            // whole window. Discovery turns this into the extract's errors; the lifecycle scan into "status unknown".
+            // whole window.
             if (pageCount++ >= MAX_PAGE_COUNT) {
                 return [ok: false, orderIds: [], errors: [("Shopify return events ran past " + MAX_PAGE_COUNT +
                         " pages without ending, so the window was not read in full. Read a shorter window.").toString()]]
@@ -631,17 +586,9 @@ class ShopifyReturnRefsSupport {
             List nodes = (eventsConnection.get("nodes") instanceof List) ? (List) eventsConnection.get("nodes") : []
             nodes.each { Object rawNode ->
                 if (!(rawNode instanceof Map)) return
-                Map event = (Map) rawNode
-                String subjectId = bareId(event.get("subjectId"))
+                String subjectId = bareId(((Map) rawNode).get("subjectId"))
                 if (!subjectId) return
-                orderIds.add(subjectId)
-                eventsByOrderId.computeIfAbsent(subjectId) { [] }.add([
-                        id               : bareId(event.get("id")),
-                        action           : normalize(event.get("action")),
-                        createdAt        : normalize(event.get("createdAt")),
-                        returnLineItemIds: returnLineItemIds(event.get("arguments")),
-                        returnName       : returnName(event.get("message")),
-                ] as Map<String, Object>)
+                if (!eventIdByOrderId.containsKey(subjectId)) eventIdByOrderId.put(subjectId, bareId(((Map) rawNode).get("id")))
             }
             Map pageInfo = (Map) eventsConnection.get("pageInfo")
             if (pageInfo?.get("hasNextPage") != true) break
@@ -651,199 +598,38 @@ class ShopifyReturnRefsSupport {
                         "cursor after page " + pageCount + ", so the window was not read in full.").toString()]]
             }
         }
-        return [ok: true, orderIds: new ArrayList<String>(orderIds), eventsByOrderId: eventsByOrderId, errors: []]
-    }
-
-    /** The return's name ("#GOR196861210-R1") out of an event message, or null. */
-    static String returnName(Object rawMessage) {
-        String text = normalize(rawMessage)?.replaceAll(/<[^>]*>/, "")
-        if (!text) return null
-        Matcher m = RETURN_NAME_IN_MESSAGE.matcher(text)
-        return m.find() ? m.group(1) : null
-    }
-
-    /** return_created's arguments: [{return_line_items: [{id, quantity}], ...}]. Anything else yields none. */
-    private static List<String> returnLineItemIds(Object rawArguments) {
-        List arguments = rawArguments instanceof List ? (List) rawArguments : []
-        List<String> ids = []
-        arguments.each { Object argument ->
-            if (!(argument instanceof Map)) return
-            Object lines = ((Map) argument).get("return_line_items")
-            if (!(lines instanceof List)) return
-            ((List) lines).each { Object line ->
-                String id = line instanceof Map ? normalize(((Map) line).get("id")) : null
-                if (id) ids.add(id)
-            }
-        }
-        return ids
+        return [ok: true, orderIds: new ArrayList<String>(eventIdByOrderId.keySet()), eventIdByOrderId: eventIdByOrderId, errors: []]
     }
 
     /**
-     * UNREADABLE ORDERS: one RETURN row per in-window return_created event, keyed by the event id, with
-     * the order lines its return line items resolve to. See the constant block for why. A return line
-     * item that resolves to no line leaves the row's lineIds short, which can only stop a pairing, never
-     * cause one. Orders whose only in-window activity is refund_created cannot be rebuilt at all and are
-     * counted and named instead.
+     * PAST THE READ LIMIT: each order read through its first event's subject, in the order given. An order its event
+     * does not answer, or answers with another order, fails the read: nothing is passed over unchecked.
      */
-    private static List<Map<String, Object>> rebuildUnreadableOrderReturns(Map authConfig, List<String> unreadableOrderIds,
-                                                                           Map<String, List<Map<String, Object>>> eventsByOrderId,
-                                                                           long floorMillis, long windowEndMillis, Closure exec,
-                                                                           Map options, List<String> warnings, List<String> errors,
-                                                                           Map<String, Integer> counts) {
-        List<Map<String, Object>> rows = []
-        List<String> refundOnlyOrderIds = []
-        int refundEventsUnchecked = 0
-        int refundEventsOnRebuiltOrders = 0
-        Map<String, Map<String, Object>> eventByKey = [:]
-        unreadableOrderIds.each { String orderId ->
-            // The readable path's window filter, so an event with no parseable createdAt is kept with its warning here too.
-            List<Map<String, Object>> inWindowEvents = inWindow((List<Map<String, Object>>) (eventsByOrderId.get(orderId) ?: []),
-                    orderId, "event", floorMillis, windowEndMillis, warnings)
-            int refundEvents = inWindowEvents.count { it.action == ACTION_REFUND_CREATED } as int
-            refundEventsUnchecked += refundEvents
-            List<Map<String, Object>> returnEvents = inWindowEvents.findAll { it.action == ACTION_RETURN_CREATED && it.id }
-            if (returnEvents.isEmpty()) {
-                if (refundEvents) refundOnlyOrderIds.add(orderId)
-                return
-            }
-            refundEventsOnRebuiltOrders += refundEvents
-            returnEvents.each { Map<String, Object> e -> eventByKey.put("${orderId}|${e.id}".toString(), e + [orderId: orderId]) }
-        }
-
-        List<String> returnLineItemIds = eventByKey.values().collectMany { (List<String>) it.returnLineItemIds }.unique()
-        Map<String, String> lineIdByReturnLineItem = [:]
-        returnLineItemIds.collate(MAX_IDS_PER_NODES_CALL).each { List<String> chunk ->
+    private static List<Map> readThroughEvents(Map authConfig, String document, Map<String, Object> byIdVariables,
+                                               List<String> orderIds, Map<String, String> eventIdByOrderId,
+                                               Closure exec, Map options, List<String> errors) {
+        List<Map> orders = []
+        orderIds.collate(MAX_IDS_PER_NODES_CALL).each { List<String> chunk ->
             if (errors) return
-            List rawNodes = fetchNodes(authConfig, RETURN_LINE_ITEMS_DOCUMENT,
-                    [ids: chunk.collect { ("gid://shopify/ReturnLineItem/" + it).toString() }], exec, options, errors,
-                    "Shopify return line item fetch failed.", "Shopify return line item response had no nodes list.")
+            Map<String, Object> variables = new LinkedHashMap<>(byIdVariables)
+            variables.put("ids", chunk.collect { ("gid://shopify/BasicEvent/" + eventIdByOrderId.get(it)).toString() })
+            List rawNodes = fetchNodes(authConfig, document, variables, exec, options, errors,
+                    "Shopify read of orders past the 60-day limit through their events failed.",
+                    "Shopify's answer for orders past the 60-day limit had no nodes list.")
             if (rawNodes == null) return
-            rawNodes.each { Object rawNode ->
-                if (!(rawNode instanceof Map)) return
-                String lineId = bareId(walk(rawNode, ["fulfillmentLineItem", "lineItem", "id"]))
-                String returnLineItemId = bareId(((Map) rawNode).get("id"))
-                if (lineId && returnLineItemId) lineIdByReturnLineItem.put(returnLineItemId, lineId)
+            chunk.eachWithIndex { String orderId, int index ->
+                Object rawNode = index < rawNodes.size() ? rawNodes[index] : null
+                Object subject = rawNode instanceof Map ? ((Map) rawNode).get("subject") : null
+                String answered = subject instanceof Map ? bareId(((Map) subject).get("legacyResourceId") ?: ((Map) subject).get("id")) : null
+                if (answered == orderId) {
+                    orders.add((Map) subject)
+                    return
+                }
+                errors.add(("Order ${orderId} is past Shopify's 60-day read limit and its event ${eventIdByOrderId.get(orderId)} " +
+                        (answered ? "answered with order ${answered}" : "gave no order") + ", so its returns were not checked.").toString())
             }
         }
-        if (errors) return []
-
-        Map<String, List<Map<String, Object>>> lifecycleByOrderId = lifecycleEvents(authConfig, eventByKey.values(), exec, options, warnings)
-        Map<String, String> statusByKey = [:]
-        if (lifecycleByOrderId != null) {
-            eventByKey.each { String key, Map<String, Object> e ->
-                statusByKey.put(key, statusFromEvents(e, lifecycleByOrderId.get((String) e.orderId) ?: []))
-            }
-        }
-        Map<String, String> orderStatusByOrderId = [:]
-        eventByKey.groupBy { String key, Map<String, Object> e -> (String) e.orderId }.each { String orderId, Map<String, Map<String, Object>> byKey ->
-            String orderStatus = orderReturnStatusFromEvents(byKey.keySet().collect { statusByKey.get(it) })
-            if (orderStatus) orderStatusByOrderId.put(orderId, orderStatus)
-        }
-        int canceled = 0
-        eventByKey.each { String key, Map<String, Object> e ->
-            String status = statusByKey.get(key)
-            if (status == RETURN_STATUS_CANCELED) {
-                canceled++
-                return
-            }
-            List<String> lineIds = ((List<String>) e.returnLineItemIds).collect { lineIdByReturnLineItem.get(it) }
-                    .findAll { it }.unique().sort()
-            Map<String, Object> row = [
-                    refundOrReturnId    : e.id,
-                    refundOrReturnType  : ID_TYPE_RETURN,
-                    orderId             : e.orderId,
-                    createdAt           : e.createdAt,
-                    (LINE_IDS_FIELD)    : lineIds ? lineIds.join(",") : null,
-                    (ORDER_READABLE_FIELD): false,
-            ] as Map<String, Object>
-            if (status) row.put(RETURN_STATUS_FROM_EVENTS_FIELD, status)
-            String orderStatus = orderStatusByOrderId.get((String) e.orderId)
-            if (orderStatus) {
-                row.put("orderReturnStatus", orderStatus)
-                row.put(ORDER_RETURN_STATUS_SOURCE_FIELD, ORDER_RETURN_STATUS_SOURCE_EVENTS)
-            }
-            rows.add(row)
-        }
-        counts.rows = rows.size()
-        counts.refundOnly = refundOnlyOrderIds.size()
-        counts.canceled = canceled
-        counts.refundEventsUnchecked = refundEventsUnchecked
-
-        warnings.add(("${unreadableOrderIds.size()} order(s) with return or refund activity in this window are older " +
-                "than Shopify's 60-day order read limit. ${rows.size()} return(s) on them were rebuilt from their " +
-                "return events and are checked by order and line" +
-                (canceled ? "; ${canceled} canceled return(s) on them were left out" : "") +
-                (refundEventsOnRebuiltOrders ? "; ${refundEventsOnRebuiltOrders} refund(s) on them were not checked, " +
-                        "since Shopify does not expose refunds on orders past the read limit" : "") + ".").toString())
-        if (refundOnlyOrderIds) {
-            warnings.add(("${refundOnlyOrderIds.size()} of those order(s) had only a refund in this window, which " +
-                    "Shopify does not expose on orders past the read limit, so they were not checked: " +
-                    refundOnlyOrderIds.take(MAX_LISTED_ORDER_IDS).join(", ") +
-                    (refundOnlyOrderIds.size() > MAX_LISTED_ORDER_IDS ? " and ${refundOnlyOrderIds.size() - MAX_LISTED_ORDER_IDS} more" : "") +
-                    ".").toString())
-        }
-        return rows
-    }
-
-    static final String RETURN_STATUS_CANCELED = "CANCELED"
-    static final String RETURN_STATUS_OPEN = "OPEN"
-
-    /**
-     * The rebuilt returns' lifecycle events, by order, read from the earliest rebuilt return to now. Null
-     * when the scan fails: status unknown, every row stays (see A REBUILT RETURN'S STATUS).
-     */
-    private static Map<String, List<Map<String, Object>>> lifecycleEvents(Map authConfig, Collection<Map<String, Object>> rebuilt,
-                                                                          Closure exec, Map options, List<String> warnings) {
-        if (rebuilt.isEmpty()) return [:]
-        Long floor = rebuilt.collect { parseIsoMillis(it.createdAt) }.findAll { it != null }.min()
-        if (floor == null) return [:]
-        Map<String, Object> scan = scanEvents(authConfig, ("subject_type:Order AND (" + LIFECYCLE_ACTIONS + ") " +
-                "AND created_at:>='" + Instant.ofEpochMilli(floor).toString() + "'").toString(), exec, options, warnings)
-        if (scan.get("ok") != true) {
-            warnings.add(("Could not read the return status of returns rebuilt for orders past the 60-day limit (" +
-                    ((List) (scan.get("errors") ?: [])).take(2).join("; ") + "); they are all checked.").toString())
-            return null
-        }
-        return (Map<String, List<Map<String, Object>>>) (scan.get("eventsByOrderId") ?: [:])
-    }
-
-    static final String ORDER_RETURN_STATUS_SOURCE_FIELD = "orderReturnStatusSource"
-    static final String ORDER_RETURN_STATUS_SOURCE_EVENTS = "events"
-
-    /**
-     * Shopify's Order.returnStatus rule over the order's rebuilt returns, so a tenant's orderReturnStatus
-     * exclusion (Dolls Kill: EXCLUDE_IN IN_PROGRESS) reaches rebuilt rows too. Matched Order.returnStatus on
-     * 137/137 readable gorjana orders, and Dolls Kill's readable orders show the same pattern:
-     * any OPEN -> IN_PROGRESS, else any CLOSED -> RETURNED, all CANCELED -> NO_RETURN.
-     * IN_PROGRESS is certain; RETURNED / NO_RETURN cover only the returns this run rebuilt, so an older
-     * still-open return outside the scan would make Shopify say IN_PROGRESS where this says otherwise —
-     * that keeps a row, it never hides one. Any unknown status -> null (no field, as before).
-     */
-    private static String orderReturnStatusFromEvents(List<String> statuses) {
-        if (statuses.isEmpty() || statuses.any { it == null }) return null
-        if (statuses.contains(RETURN_STATUS_OPEN)) return "IN_PROGRESS"
-        if (statuses.contains(RETURN_STATUS_CLOSED)) return "RETURNED"
-        return "NO_RETURN"
-    }
-
-    /** CLOSED, CANCELED or OPEN: the last of this return's own lifecycle events since it was created. */
-    private static String statusFromEvents(Map<String, Object> created, List<Map<String, Object>> orderEvents) {
-        Long createdMillis = parseIsoMillis(created.createdAt)
-        String name = (String) created.returnName
-        Set<String> lines = new HashSet<String>((List<String>) (created.returnLineItemIds ?: []))
-        Map<String, Object> last = orderEvents.findAll { Map<String, Object> e ->
-            Long at = parseIsoMillis(e.createdAt)
-            if (at == null || createdMillis == null || at < createdMillis) return false
-            String eName = (String) e.returnName
-            // Name first: two returns on one order never share it. Lines only when either side lacks a name.
-            if (name && eName) return name == eName
-            return ((List<String>) (e.returnLineItemIds ?: [])).any { lines.contains(it) }
-        }.max { parseIsoMillis(it.createdAt) }
-        switch (last?.action) {
-            case ACTION_RETURN_CANCELED: return RETURN_STATUS_CANCELED
-            case ACTION_RETURN_CLOSED: return RETURN_STATUS_CLOSED
-            default: return RETURN_STATUS_OPEN
-        }
+        return orders
     }
 
     private static final String REFUND_SELECTION =
