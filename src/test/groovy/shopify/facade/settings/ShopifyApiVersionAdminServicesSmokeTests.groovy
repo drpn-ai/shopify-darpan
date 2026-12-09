@@ -11,12 +11,14 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
 import org.moqui.context.ExecutionContext
+import shopify.graphql.ShopifySourceCatalog
 
 import java.sql.Timestamp
 import java.time.Instant
 
 import static org.junit.jupiter.api.Assertions.assertEquals
 import static org.junit.jupiter.api.Assertions.assertFalse
+import static org.junit.jupiter.api.Assertions.assertNotNull
 import static org.junit.jupiter.api.Assertions.assertNull
 import static org.junit.jupiter.api.Assertions.assertTrue
 
@@ -46,6 +48,7 @@ class ShopifyApiVersionAdminServicesSmokeTests {
 
     @AfterAll
     void cleanup() {
+        asSystem { ec.entity.find("darpan.shopify.ShopifyApiVersionOverride").deleteAll() }
         ErrorChatSupport.resetForTests()
         DarpanSettings.resetForTests()
         ReconciliationSmokeTestSupport.cleanupMoqui(ec)
@@ -65,6 +68,10 @@ class ShopifyApiVersionAdminServicesSmokeTests {
         call("save#ShopifyApiVersion", [apiVersion: "2026-01", retiresDate: Timestamp.from(Instant.parse("2027-02-01T15:00:00Z"))])
         assertTrue(ec.message.hasError())
         assertEquals(0L, asSystem { ec.entity.find("darpan.shopify.ShopifyApiVersion").count() })
+        ec.message.clearErrors()
+        call("save#ShopifyApiVersion", [apiVersion: "2027-01", supported: "Y"])
+        assertTrue(ec.message.hasError())
+        assertEquals(0L, asSystem { ec.entity.find("darpan.shopify.ShopifyApiVersionOverride").count() })
     }
 
     @Test
@@ -105,6 +112,52 @@ class ShopifyApiVersionAdminServicesSmokeTests {
         setSuperAdmin(true)
         call("save#ShopifyApiVersion", [apiVersion: "unstable", retiresDate: Timestamp.from(Instant.parse("2027-02-01T15:00:00Z"))])
         assertTrue(ec.message.errors.join(" ").contains("year and month"))
+    }
+
+    @Test
+    void aSuperAdminAddsAVersionWithoutADeployAndTakesItBack() {
+        // DAR-BE-309: supported Y adds a version to what Darpan accepts; DEFAULT removes the override.
+        setSuperAdmin(true)
+        Map added = (Map) call("save#ShopifyApiVersion", [apiVersion: "2027-01", supported: "y"]).shopifyApiVersion
+        assertFalse(ec.message.hasError(), "${ec.message.errors}")
+        assertTrue(added.supportedByDarpan as boolean)
+        assertEquals("Y", added.supportOverride)
+        assertNotNull(ShopifySourceCatalog.requireSource(ShopifySourceCatalog.SHOPIFY_ORDERS, "2027-01"))
+        assertEquals(0L, asSystem { ec.entity.find("darpan.shopify.ShopifyApiVersion").count() }, "no retirement date was saved")
+
+        call("save#ShopifyApiVersion", [apiVersion: "2027-01", supported: "DEFAULT"])
+        assertFalse(ec.message.hasError(), "${ec.message.errors}")
+        assertNull(ShopifySourceCatalog.getSource(ShopifySourceCatalog.SHOPIFY_ORDERS, "2027-01"))
+        assertEquals(0L, asSystem { ec.entity.find("darpan.shopify.ShopifyApiVersionOverride").count() })
+    }
+
+    @Test
+    void withdrawingAVersionKeepsItsSavedDateAndRefusesReadsOnIt() {
+        setSuperAdmin(true)
+        Timestamp moved = Timestamp.from(Instant.parse("2027-02-01T15:00:00Z"))
+        call("save#ShopifyApiVersion", [apiVersion: "2026-01", retiresDate: moved])
+        Map withdrawn = (Map) call("save#ShopifyApiVersion", [apiVersion: "2026-01", supported: "N"]).shopifyApiVersion
+        assertFalse(ec.message.hasError(), "${ec.message.errors}")
+        assertFalse(withdrawn.supportedByDarpan as boolean)
+        assertEquals("RECORDED", withdrawn.dateSource, "a support-only save leaves the saved date alone")
+        assertNull(ShopifySourceCatalog.getSource(ShopifySourceCatalog.SHOPIFY_ORDERS, "2026-01"))
+
+        call("save#ShopifyApiVersion", [apiVersion: "2026-01", supported: "DEFAULT"])
+        call("save#ShopifyApiVersion", [apiVersion: "2026-01"])
+        assertFalse(ec.message.hasError(), "${ec.message.errors}")
+        assertNotNull(ShopifySourceCatalog.getSource(ShopifySourceCatalog.SHOPIFY_ORDERS, "2026-01"))
+    }
+
+    @Test
+    void supportIsYNOrDefaultAndUnstableCanBeWithdrawn() {
+        setSuperAdmin(true)
+        call("save#ShopifyApiVersion", [apiVersion: "2027-01", supported: "maybe"])
+        assertTrue(ec.message.errors.join(" ").contains("Y, N or DEFAULT"), "${ec.message.errors}")
+        ec.message.clearErrors()
+        call("save#ShopifyApiVersion", [apiVersion: "unstable", supported: "N"])
+        assertFalse(ec.message.hasError(), "${ec.message.errors}")
+        assertNull(ShopifySourceCatalog.getSource(ShopifySourceCatalog.SHOPIFY_ORDERS, "unstable"))
+        call("save#ShopifyApiVersion", [apiVersion: "unstable", supported: "DEFAULT"])
     }
 
     @Test

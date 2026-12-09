@@ -24,32 +24,57 @@
 
     <service verb="save" noun="ShopifyApiVersion" allow-remote="true" authenticate="true">
         <description>Saves the date Shopify retires a version, when it is not Shopify's usual one. An empty retiresDate
-            removes the saved date, so the version goes back to Shopify's rule.</description>
+            removes the saved date, so the version goes back to Shopify's rule. DAR-BE-309: with supported, saves instead
+            whether Darpan accepts the version (Y adds it to the shipped list, N withdraws it, DEFAULT goes back to the shipped
+            list) and leaves the saved date alone unless retiresDate is given too.</description>
         <in-parameters>
             <parameter name="apiVersion" required="true"><description>A dated version, such as 2026-10.</description></parameter>
             <parameter name="retiresDate" type="Timestamp"/>
             <parameter name="note"/>
+            <parameter name="supported"><description>Y, N or DEFAULT (DAR-BE-309). Absent: support is left as it is.</description></parameter>
         </in-parameters>
         <out-parameters><parameter name="shopifyApiVersion" type="Map"/></out-parameters>
         <actions>
             <if condition="!darpan.admin.AdminAccessSupport.requireSuperAdmin(ec)"><return/></if>
             <set field="version" from="shopify.facade.settings.ShopifyApiVersionSupport.normalizeVersion(apiVersion)"/>
-            <if condition="!(version ==~ /\d{4}-(0[1-9]|1[0-2])/)">
+            <set field="support" from="supported?.toString()?.trim()?.toUpperCase() ?: null"/>
+            <if condition="support != null &amp;&amp; !(support in ['Y', 'N', 'DEFAULT'])">
+                <return error="true" message="Supported is Y, N or DEFAULT."/>
+            </if>
+            <!-- unstable has no retirement date, but it can be withdrawn and given back. -->
+            <if condition="!(version ==~ /\d{4}-(0[1-9]|1[0-2])/) &amp;&amp; !(support != null &amp;&amp; version == 'unstable' &amp;&amp; !retiresDate)">
                 <return error="true" message="An API version is a year and month, such as 2026-10."/>
             </if>
-            <entity-find-one entity-name="darpan.shopify.ShopifyApiVersion" value-field="saved" for-update="true">
-                <field-map field-name="apiVersion" from="version"/></entity-find-one>
-            <if condition="retiresDate">
-                <if condition="saved == null">
-                    <entity-make-value entity-name="darpan.shopify.ShopifyApiVersion" value-field="saved"/>
-                    <set field="saved.apiVersion" from="version"/>
+            <if condition="support != null">
+                <entity-find-one entity-name="darpan.shopify.ShopifyApiVersionOverride" value-field="override" for-update="true">
+                    <field-map field-name="apiVersion" from="version"/></entity-find-one>
+                <if condition="support == 'DEFAULT'">
+                    <if condition="override != null"><entity-delete value-field="override"/></if>
+                    <else>
+                        <if condition="override == null">
+                            <entity-make-value entity-name="darpan.shopify.ShopifyApiVersionOverride" value-field="override"/>
+                            <set field="override.apiVersion" from="version"/>
+                        </if>
+                        <set field="override.supported" from="support"/>
+                        <entity-create value-field="override" or-update="true"/>
+                    </else>
                 </if>
-                <set field="saved.retiresDate" from="retiresDate"/>
-                <set field="saved.note" from="note?.trim() ?: null"/>
-                <entity-create value-field="saved" or-update="true"/>
-                <else>
-                    <if condition="saved != null"><entity-delete value-field="saved"/></if>
-                </else>
+            </if>
+            <if condition="support == null || retiresDate">
+                <entity-find-one entity-name="darpan.shopify.ShopifyApiVersion" value-field="saved" for-update="true">
+                    <field-map field-name="apiVersion" from="version"/></entity-find-one>
+                <if condition="retiresDate">
+                    <if condition="saved == null">
+                        <entity-make-value entity-name="darpan.shopify.ShopifyApiVersion" value-field="saved"/>
+                        <set field="saved.apiVersion" from="version"/>
+                    </if>
+                    <set field="saved.retiresDate" from="retiresDate"/>
+                    <set field="saved.note" from="note?.trim() ?: null"/>
+                    <entity-create value-field="saved" or-update="true"/>
+                    <else>
+                        <if condition="saved != null"><entity-delete value-field="saved"/></if>
+                    </else>
+                </if>
             </if>
             <set field="shopifyApiVersion" from="shopify.facade.settings.ShopifyApiVersionSupport.loadBoard(ec).find { it.apiVersion == version }"/>
         </actions>

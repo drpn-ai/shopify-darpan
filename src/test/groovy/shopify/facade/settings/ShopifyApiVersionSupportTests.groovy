@@ -83,7 +83,7 @@ class ShopifyApiVersionSupportTests {
 
     @Test
     void aVersionMoreThanNinetyDaysOutIsOk() {
-        Map v = entry(ShopifyApiVersionSupport.board([conn("100", "2026-10")], [:], [], DEC_5), "2026-10")
+        Map v = entry(ShopifyApiVersionSupport.board([conn("100", "2026-10")], [:], ["2026-10"], DEC_5), "2026-10")
         assertEquals("OK", v.state)
         assertFalse(v.needsAttention as boolean)
     }
@@ -100,6 +100,31 @@ class ShopifyApiVersionSupportTests {
         List<Map> board = ShopifyApiVersionSupport.board([conn("100", "2024-10")], [:], ["2026-01"], DEC_5)
         assertTrue(entry(board, "2026-01").supportedByDarpan as boolean)
         assertFalse(entry(board, "2024-10").supportedByDarpan as boolean)
+    }
+
+    @Test
+    void aVersionSavedSupportedShowsOnTheBoardAsSupported() {
+        // DAR-BE-309: the board reads the versions in effect, not the shipped list alone.
+        Map v = entry(ShopifyApiVersionSupport.board([], [:], ["2026-10", "2027-01"], DEC_5, ["2027-01": "Y"]), "2027-01")
+        assertTrue(v.supportedByDarpan as boolean)
+        assertEquals("Y", v.supportOverride)
+    }
+
+    @Test
+    void aWithdrawnVersionInUseIsUnsupportedAndNeedsAttention() {
+        // Every read on it is refused, so a live connection on it needs moving whatever its retirement date.
+        Map v = entry(ShopifyApiVersionSupport.board([conn("100", "2026-10")], [:], ["2026-07"], DEC_5, ["2026-10": "N"]), "2026-10")
+        assertFalse(v.supportedByDarpan as boolean)
+        assertEquals("N", v.supportOverride)
+        assertEquals("OK", v.state)
+        assertTrue(v.needsAttention as boolean)
+    }
+
+    @Test
+    void aWithdrawnVersionNoConnectionNamesStaysOnTheBoardSoItCanBeUndone() {
+        Map v = entry(ShopifyApiVersionSupport.board([], [:], ["2026-07"], DEC_5, ["2026-10": "N"]), "2026-10")
+        assertFalse(v.supportedByDarpan as boolean)
+        assertFalse(v.needsAttention as boolean)
     }
 
     @Test

@@ -7,7 +7,7 @@ import darpan.reconciliation.automation.SourceEndpointAccessSupport
 import darpan.reconciliation.notification.TenantNotificationSupport
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
-import shopify.graphql.ShopifySourceCatalog
+import shopify.graphql.ShopifyApiVersions
 
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -248,9 +248,9 @@ class ShopifyInstallSupport {
 
     // ---- store the connection ------------------------------------------------------------------
 
-    /** The newest dated API version Darpan supports (never "unstable"). */
-    private static String defaultApiVersion() {
-        return ShopifySourceCatalog.SUPPORTED_API_VERSIONS.findAll { it ==~ /\d{4}-\d{2}/ }.max()
+    /** The newest dated API version Darpan accepts now (never "unstable"): DAR-BE-309, the versions in effect. */
+    static String defaultApiVersion() {
+        return ShopifyApiVersions.effective().findAll { it ==~ /\d{4}-\d{2}/ }.max()
     }
 
     /**

@@ -2,6 +2,7 @@ package shopify.facade.settings
 
 import darpan.facade.common.TenantScopedFinder
 import darpan.ops.ErrorChatSupport
+import shopify.graphql.ShopifyApiVersions
 import shopify.graphql.ShopifySourceCatalog
 
 import java.sql.Timestamp
@@ -40,11 +41,13 @@ class ShopifyApiVersionSupport {
     }
 
     /**
-     * One row per version: every version a live connection names, every dated version Darpan supports ({@code known}),
-     * and every saved one. connections: [shopifyAuthConfigId, apiVersion, tenantId, tenantName, shopApiUrl, description];
-     * recorded: version -> [retiresDate, note].
+     * One row per version: every version a live connection names, every dated version Darpan accepts ({@code supported}, the
+     * versions in effect: ShopifyApiVersions), every saved date and every saved support override.
+     * connections: [shopifyAuthConfigId, apiVersion, tenantId, tenantName, shopApiUrl, description];
+     * recorded: version -> [retiresDate, note]; overrides: version -> Y/N (DAR-BE-309).
      */
-    static List<Map> board(List<Map> connections, Map<String, Map> recorded, Collection<String> known, Instant now) {
+    static List<Map> board(List<Map> connections, Map<String, Map> recorded, Collection<String> supported, Instant now,
+                           Map<String, String> overrides = [:]) {
         Map<String, List<Map>> byVersion = [:]
         (connections ?: []).each { Map c ->
             String v = normalizeVersion(c.apiVersion)
@@ -52,9 +55,11 @@ class ShopifyApiVersionSupport {
         }
         Set<String> versions = new TreeSet<String>()
         versions.addAll(byVersion.keySet())
-        versions.addAll((known ?: []).collect { normalizeVersion(it) }.findAll { it })
+        Set<String> accepted = (supported ?: []).collect { normalizeVersion(it) }.findAll { it } as Set<String>
+        Map<String, String> override = (overrides ?: [:]).collectEntries { k, v -> [(normalizeVersion(k)): v] } as Map<String, String>
+        versions.addAll(accepted.findAll { ruleRetiresAt(it) != null })
         versions.addAll((recorded ?: [:]).keySet().collect { normalizeVersion(it) }.findAll { it })
-        Set<String> supported = ShopifySourceCatalog.SUPPORTED_API_VERSIONS as Set<String>
+        versions.addAll(override.keySet().findAll { it })
 
         return versions.collect { String v ->
             Map saved = (recorded ?: [:]).get(v)
@@ -70,8 +75,10 @@ class ShopifyApiVersionSupport {
                     note             : saved?.note,
                     daysLeft         : daysLeft,
                     state            : state,
-                    supportedByDarpan: supported.contains(v),
-                    needsAttention   : !using.isEmpty() && state != "OK",
+                    supportedByDarpan: accepted.contains(v),
+                    supportOverride  : override.get(v),
+                    // A live connection on a version Darpan refuses has every read refused, whatever its date.
+                    needsAttention   : !using.isEmpty() && (state != "OK" || !accepted.contains(v)),
                     connectionCount  : using.size(),
                     connections      : using] as Map
         }
@@ -117,8 +124,8 @@ class ShopifyApiVersionSupport {
                 "DAR-ADMIN-020: platform-owned retirement dates, no tenant column")
                 .useCache(false).list()
                 .collectEntries { [(normalizeVersion(it.apiVersion)): [retiresDate: it.retiresDate, note: it.note]] }
-        List<String> known = ShopifySourceCatalog.SUPPORTED_API_VERSIONS.findAll { ruleRetiresAt(it) != null }
-        return board(connections, recorded, known, now)
+        Map<String, String> overrides = ShopifyApiVersions.overrides()
+        return board(connections, recorded, ShopifyApiVersions.effective(ShopifySourceCatalog.SUPPORTED_API_VERSIONS, overrides), now, overrides)
     }
 
     /** The daily job: one message to Darpan's alerts room (never a client room) when {@link #alertText} has one. */

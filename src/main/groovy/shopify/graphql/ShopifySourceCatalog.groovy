@@ -8,6 +8,10 @@ class ShopifySourceCatalog {
     static final String SHOPIFY_ORDER_LINE_UNITS = "SHOPIFY_ORDER_LINE_UNITS"
     /** DAR-BE-368: the orders read with each order's lines; bulk only, never offered in the field picker. */
     static final String SHOPIFY_ORDERS_WITH_LINES = "SHOPIFY_ORDERS_WITH_LINES"
+    /**
+     * The shipped default of the Shopify Admin API versions Darpan accepts. DAR-BE-309: what is in effect is
+     * ShopifyApiVersions.effective(): this list plus versions a super admin saved supported, less ones saved withdrawn.
+     */
     static final List<String> SUPPORTED_API_VERSIONS = [
         "2025-07",
         "2025-10",
@@ -42,7 +46,6 @@ class ShopifySourceCatalog {
         paginationStrategy       : "CURSOR",
         defaultPageSize          : 100,
         maxPageSize              : 250,
-        supportedApiVersions     : SUPPORTED_API_VERSIONS,
         defaultSelectedFieldPaths: [
             "id",
             "legacyResourceId",
@@ -184,7 +187,6 @@ class ShopifySourceCatalog {
         paginationStrategy       : "CURSOR",
         defaultPageSize          : 100,
         maxPageSize              : 250,
-        supportedApiVersions     : SUPPORTED_API_VERSIONS,
         defaultSelectedFieldPaths: [
             "id",
             "legacyResourceId",
@@ -338,18 +340,12 @@ class ShopifySourceCatalog {
      *
      * Shares ORDER_SOURCE's field definitions - the lineItems.* paths already exist there for the
      * cursor path - plus three state scalars of its own (see fields below), and otherwise differs
-     * in exactly two ways.
+     * in one way (its version list went with 2024-10, DAR-BE-309).
      *
      * allowsBulkConnections: this source's extractor EXPECTS __parentId child lines, because they
      * ARE its records. Measured against gorjana production 2026-09-02: bulk `orders { lineItems }`
      * is READABLE on the live token while fulfillmentOrders is DENIED, so this is the sweep that
      * works today rather than the one the vendor's docs point at.
-     *
-     * supportedApiVersions: its own list, including 2024-10. gorjana production runs 2024-10 while
-     * the shared SUPPORTED_API_VERSIONS starts at 2025-07, so a source restricted to the shared
-     * list could not run on the one tenant this feature was built for. The shared constant is
-     * deliberately NOT widened - it is a contract the other sources rely on - and this divergence
-     * is narrow, intentional, and confined to the source that needs it.
      *
      * DECLARATION ORDER IS LOAD-BEARING: this must stay ABOVE SOURCES_BY_ID. Static fields
      * initialise top-down, so a source declared below the registry is still null when the registry
@@ -369,7 +365,6 @@ class ShopifySourceCatalog {
         paginationStrategy          : "CURSOR",
         defaultPageSize             : 100,
         maxPageSize                 : 250,
-        supportedApiVersions        : (["2024-10"] + SUPPORTED_API_VERSIONS).unique().asImmutable(),
         defaultSelectedFieldPaths   : [
             "id",
             "legacyResourceId",
@@ -457,9 +452,8 @@ class ShopifySourceCatalog {
     ].asImmutable()
 
     static List<Map<String, Object>> listSources(Object apiVersion = null) {
-        String normalizedApiVersion = normalizeApiVersion(apiVersion)
+        if (!supportsApiVersion(normalizeApiVersion(apiVersion))) return []
         return SOURCES_BY_ID.values()
-            .findAll { Map<String, Object> source -> !normalizedApiVersion || supportsApiVersion(source, normalizedApiVersion) }
             .collect { Map<String, Object> source -> copySource(source) }
             .sort { left, right -> (left.label ?: left.sourceDefinitionId) <=> (right.label ?: right.sourceDefinitionId) }
     }
@@ -468,8 +462,7 @@ class ShopifySourceCatalog {
         String sourceId = normalizeSourceDefinitionId(sourceDefinitionId)
         Map<String, Object> source = SOURCES_BY_ID[sourceId] ?: EXTRACT_ONLY_SOURCES[sourceId]
         if (!source) return null
-        String normalizedApiVersion = normalizeApiVersion(apiVersion)
-        if (normalizedApiVersion && !supportsApiVersion(source, normalizedApiVersion)) return null
+        if (!supportsApiVersion(normalizeApiVersion(apiVersion))) return null
         return copySource(source)
     }
 
@@ -504,9 +497,9 @@ class ShopifySourceCatalog {
         return normalize(apiVersion)?.toLowerCase()
     }
 
-    private static boolean supportsApiVersion(Map<String, Object> source, String apiVersion) {
-        if (!apiVersion) return true
-        return ((List<String>) (source.supportedApiVersions ?: [])).contains(apiVersion)
+    /** DAR-BE-309: every source runs on the versions in effect (ShopifyApiVersions: the default plus saved overrides). */
+    private static boolean supportsApiVersion(String apiVersion) {
+        return !apiVersion || ShopifyApiVersions.effective().contains(apiVersion)
     }
 
     private static Map<String, Object> copySource(Map<String, Object> source) {
@@ -528,7 +521,7 @@ class ShopifySourceCatalog {
             // by the very guard it opts out of - with an error naming lineItems rather than the
             // omission that actually caused it.
             allowsBulkConnections    : source.allowsBulkConnections == true,
-            supportedApiVersions     : new ArrayList(source.supportedApiVersions as List),
+            supportedApiVersions     : new ArrayList(ShopifyApiVersions.effective()),
             defaultSelectedFieldPaths: new ArrayList(source.defaultSelectedFieldPaths as List),
             defaultBulkSelectedFieldPaths: new ArrayList(source.defaultBulkSelectedFieldPaths as List),
             supportedFilters         : (source.supportedFilters as Map).collectEntries { key, value -> [(key): new LinkedHashMap(value as Map)] },

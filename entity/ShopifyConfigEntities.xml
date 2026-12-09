@@ -111,4 +111,15 @@
         <field name="note" type="text-medium"/>
     </entity>
 
+    <!-- DAR-BE-309 -->
+    <entity entity-name="ShopifyApiVersionOverride" package="darpan.shopify" use="configuration">
+        <description>A Shopify Admin API version a super admin added to (supported Y) or withdrew from (N) the versions Darpan
+            accepts, on top of the shipped default (ShopifySourceCatalog.SUPPORTED_API_VERSIONS; shopify.graphql.ShopifyApiVersions).
+            Platform-owned, no tenant column; written only by admin.ShopifyApiVersionAdminServices.save#ShopifyApiVersion. Never
+            seeded, so a deploy never overwrites it. Its own table because ShopifyApiVersion.retiresDate is NOT NULL in released
+            schemas.</description>
+        <field name="apiVersion" type="id" is-pk="true"><description>Such as 2027-01, or unstable.</description></field>
+        <field name="supported" type="text-indicator" cannot-be-null="true"><description>Y adds the version; N withdraws it.</description></field>
+    </entity>
+
 </entities>
