@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  DAR-BE-177 (moved from darpan entity/TenantConfig.eecas.xml, same id): a Shopify connection write marks the tenant's
+  config version pending, as core's TenantConfig.eecas.xml does for core's tables (darpan.config.TenantConfigChangeTracker).
+-->
+<eecas xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+        xsi:noNamespaceSchemaLocation="http://moqui.org/xsd/entity-eca-3.xsd">
+    <eeca id="TenantConfigChange_ShopifyAuthConfig" entity="darpan.shopify.ShopifyAuthConfig" on-create="true" on-update="true" on-delete="true"
+            run-before="true" get-entire-entity="true">
+        <actions><script>darpan.config.TenantConfigChangeTracker.note(ec, 'darpan.shopify.ShopifyAuthConfig', entityValue, eecaOperation)</script></actions>
+    </eeca>
+</eecas>

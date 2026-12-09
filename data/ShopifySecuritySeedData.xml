@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  DAR-BE-177 (moved from darpan data/SecuritySeedData.xml with the same ids and values): the tenant filter on this
+  component's tenant-owned tables, in core's DARPAN_ACTIVE_COMPANY_SCOPE set. This component depends on darpan, so the
+  set exists first. TenantOwnedEntityFilterContractTests reads these rows with core's.
+-->
+<entity-facade-xml type="darpan-seed">
+    <!-- Audit H12.2: tenant-owned (companyUserGroupId not-null) but was missing from the filter set. -->
+    <moqui.security.EntityFilter entityFilterId="DARPAN_SCOPE_SHOPIFY_AUTH"
+            entityFilterSetId="DARPAN_ACTIVE_COMPANY_SCOPE"
+            entityName="darpan.shopify.ShopifyAuthConfig"
+            filterMap="[companyUserGroupId: activeTenantUserGroupId ?: '__NO_ACTIVE_TENANT__']"/>
+    <!-- DAR-BE-275: the callback redeems the state through findGlobalUnscoped (the token is the
+         authorization), so this filter only guards other reads. -->
+    <moqui.security.EntityFilter entityFilterId="DARPAN_SCOPE_SHOPIFY_INSTALL_STATE"
+            entityFilterSetId="DARPAN_ACTIVE_COMPANY_SCOPE"
+            entityName="darpan.shopify.ShopifyInstallState"
+            filterMap="[companyUserGroupId: activeTenantUserGroupId ?: '__NO_ACTIVE_TENANT__']"/>
+</entity-facade-xml>

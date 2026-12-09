@@ -74,7 +74,7 @@ class ShopifyAuthConfigSupport {
     }
 
     // DAR-BE-005 seam C: a bare ec.entity.find here is silently filtered by
-    // DARPAN_ACTIVE_COMPANY_SCOPE (SecuritySeedData.xml DARPAN_SCOPE_SHOPIFY_AUTH), so a
+    // DARPAN_ACTIVE_COMPANY_SCOPE (ShopifySecuritySeedData.xml DARPAN_SCOPE_SHOPIFY_AUTH), so a
     // foreign-owned row (shared or not) would be invisible before any access check runs. That
     // silence is exactly what let saveAuthConfig's null-existingConfig branch reassign a foreign
     // row's ownership to the caller's own tenant (a live cross-tenant credential hijack).

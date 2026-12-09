@@ -69,7 +69,7 @@ class ShopifyReturnRefsRollingCopyTests {
         assertTrue(dataManagerRoot.path.contains("test-data-manager"), "tests never write the dev datamanager: ${dataManagerRoot}")
         ["datasets", DataManagerSupport.RECONCILIATION_RUNS_PATH].each { new File(dataManagerRoot, it).deleteDir() }
 
-        ec.entity.makeDataLoader().location("component://darpan/data/SecuritySeedData.xml").dummyFks(true).load()
+        ReconciliationSmokeTestSupport.loadSecuritySeed(ec)
         ReconciliationSmokeTestSupport.loadSeedData(ec, "classpath://data/EntityTypeData.xml",
                 "component://moqui-rules/data/RuleSeedData.xml", "component://darpan/data/AuditSeedData.xml",
                 "component://darpan/data/JudgeSeedData.xml", "component://darpan/data/MappingSeedData.xml",

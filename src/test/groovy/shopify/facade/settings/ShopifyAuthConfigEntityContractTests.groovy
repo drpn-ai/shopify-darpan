@@ -14,7 +14,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue
  * ENTITY_NAME} constant rather than a literal entity-name string, so a grep for the literal
  * {@code "darpan.shopify.ShopifyAuthConfig"} string never matched it. A bare {@code
  * ec.entity.find(ENTITY_NAME)} there is silently filtered by {@code DARPAN_ACTIVE_COMPANY_SCOPE}
- * (SecuritySeedData.xml {@code DARPAN_SCOPE_SHOPIFY_AUTH}) on any authz-enabled read, so a
+ * (ShopifySecuritySeedData.xml {@code DARPAN_SCOPE_SHOPIFY_AUTH}) on any authz-enabled read, so a
  * foreign-owned row came back {@code null} — and {@code saveAuthConfig} treats a null
  * {@code existingConfig} as "this id is free, create it", reassigning the row to the caller's own
  * tenant and overwriting its {@code accessToken}. This is the same defect fixed on the darpan side
