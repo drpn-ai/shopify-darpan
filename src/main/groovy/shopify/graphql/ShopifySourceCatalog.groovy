@@ -99,6 +99,9 @@ class ShopifySourceCatalog {
             // order row; not protected customer data (live on malbon 2026-12-03: "Online Store", "Express Courier (Air)").
             "shippingLine.title",
             "app.name",
+            // DAR-BE-427: when Shopify fulfilled the order, for the fulfillment sync buffer (measured from the fulfillment,
+            // not the order's updatedAt). Order.fulfillments is a plain list like transactions, so inline on the order row.
+            "fulfillments.createdAt",
         ],
         supportedFilters         : [
             updatedAtFrom : [queryName: "updated_at", comparator: ">=", type: "datetime", sortKey: "UPDATED_AT"],
@@ -137,6 +140,7 @@ class ShopifySourceCatalog {
             [fieldPath: "returnStatus", label: "Return Status", type: "String", selectionPath: "returnStatus"],
             [fieldPath: "shippingLine.title", label: "Ship Method", type: "String", selectionPath: "shippingLine.title"],
             [fieldPath: "app.name", label: "Sales Channel App", type: "String", selectionPath: "app.name"],
+            [fieldPath: "fulfillments.createdAt", label: "Fulfilled At", type: "DateTime", selectionPath: "fulfillments.createdAt"],
             [fieldPath: "transactions.kind", label: "Transaction Kind", type: "String", selectionPath: "transactions.kind"],
             [fieldPath: "transactions.status", label: "Transaction Status", type: "String", selectionPath: "transactions.status"],
             [fieldPath: "transactions.gateway", label: "Transaction Gateway", type: "String", selectionPath: "transactions.gateway"],

@@ -191,11 +191,15 @@ class ShopifySourceCatalogAndQueryBuilderTests {
         // DAR-BE-453 added shippingLine.title and app.name: the ship method and the creating app (single objects, inline).
         assertEquals(legacyBulkSelection + (["sourceName", "requiresShipping", "transactions.kind", "transactions.status", "transactions.gateway",
                 "transactions.id", "transactions.parentTransaction.id", "subtotalLineItemsQuantity", "returnStatus",
-                "shippingLine.title", "app.name"] as Set),
+                "shippingLine.title", "app.name", "fulfillments.createdAt"] as Set),
                 ((List<String>) result.selectedFieldPaths) as Set)
         assertTrue((result.queryDocument as String).contains("shippingLine {") && (result.queryDocument as String).contains("app {"),
                 result.queryDocument as String)
         assertFalse((result.queryDocument as String).contains("shippingLines"), "one object, never the connection (bulk children)")
+        // DAR-BE-427 added fulfillments.createdAt: Order.fulfillments is a plain list (like transactions), inline on the order
+        // row, so the fulfillment sync buffer is measured from Shopify's fulfillment time on the same one export.
+        assertTrue((result.queryDocument as String).contains("fulfillments {"), result.queryDocument as String)
+        assertFalse((result.queryDocument as String).contains("fulfillments(first"), "bulk ignores first; a plain list")
 
         String queryDocument = result.queryDocument as String
         assertTrue(queryDocument.contains("query DarpanShopifyOrdersByDateWindow {"))

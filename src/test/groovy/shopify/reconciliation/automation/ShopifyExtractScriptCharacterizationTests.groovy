@@ -192,6 +192,22 @@ class ShopifyExtractScriptCharacterizationTests {
     }
 
     @Test
+    void ordersCarryTheirLastFulfillmentTime() {
+        // DAR-BE-427: every orders read selects each fulfillment's createdAt (inline, no bulk children) and writes the
+        // latest as lastFulfillmentAt, for the sync buffer; an order with no fulfillment has none.
+        bulkResponder = { -> [ok: true, bulkOperation: [id: "gid://shopify/BulkOperation/9", status: "COMPLETED"], records: [
+                [id: "gid://shopify/Order/4001", name: "#4001", displayFulfillmentStatus: "FULFILLED", transactions: [],
+                 fulfillments: [[createdAt: "2026-11-29T06:50:00Z"], [createdAt: "2026-11-29T06:57:00Z"]]],
+                [id: "gid://shopify/Order/4002", name: "#4002", displayFulfillmentStatus: "UNFULFILLED", transactions: [],
+                 fulfillments: []],
+        ]] }
+        Map result = call("extract#ShopifyOrders", "orders-fulfillment-time", window())
+        assertEquals([], result.errors)
+        assertTrue(bulkCalls[-1].queryDocument.toString().contains("fulfillments {"), "the orders read selects fulfillments")
+        assertEquals([["4001", "2026-11-29T06:57:00Z"], ["4002", null]], records(result).collect { [it.id, it.lastFulfillmentAt] })
+    }
+
+    @Test
     void ordersStreamEveryOrderInOrderWhateverTheFilters() {
         // DAR-BE-162 / DAR-BE-318: more orders than the old filter batch held (500), each written in the order read, none dropped.
         int total = 500 * 2 + 37

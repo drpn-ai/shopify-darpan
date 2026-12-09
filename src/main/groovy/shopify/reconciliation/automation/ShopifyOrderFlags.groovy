@@ -35,6 +35,30 @@ class ShopifyOrderFlags {
         return closed.join(",")
     }
 
+    /**
+     * DAR-BE-427: the latest of the order's fulfillments' createdAt, as a UTC instant ("2026-11-29T06:57:00Z"): when
+     * Shopify made the fulfillment that left the order FULFILLED. The fulfillment sync buffer is measured from it (MEPHISTO
+     * 2026-11-29: fulfilled 06:50-06:57 UTC, HotWax completed 07:01, read at 07:00). Null claims nothing: no fulfillment,
+     * fulfillments not read, or one whose time is missing or unreadable (it could be the latest, so an older time would
+     * end the buffer early).
+     */
+    static String lastFulfillmentAt(Object fulfillments) {
+        if (!(fulfillments instanceof Collection) || ((Collection) fulfillments).isEmpty()) return null
+        java.time.Instant last = null
+        for (Object entry : (Collection) fulfillments) {
+            Object created = entry instanceof Map ? ((Map) entry).get("createdAt") : null
+            if (created == null || !created.toString().trim()) return null
+            java.time.Instant at
+            try {
+                at = java.time.OffsetDateTime.parse(created.toString().trim()).toInstant()
+            } catch (java.time.format.DateTimeParseException ignored) {
+                return null
+            }
+            if (last == null || at.isAfter(last)) last = at
+        }
+        return last.toString()
+    }
+
     private static BigDecimal number(Object value) {
         if (value == null) return null
         try { return new BigDecimal(value.toString().trim()) } catch (NumberFormatException ignored) { return null }

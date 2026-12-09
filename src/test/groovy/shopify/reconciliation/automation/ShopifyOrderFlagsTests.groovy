@@ -72,3 +72,25 @@ class ShopifyOrderClosedLinesTests {
         assertEquals("11", ShopifyOrderFlags.closedLineIds([line("11", 0), line(null, 0)]))
     }
 }
+
+/** DAR-BE-427: the sync buffer is measured from Shopify's own fulfillment time, not the order's updatedAt. */
+class ShopifyOrderLastFulfillmentTests {
+
+    @Test void theLastFulfillmentIsTheLatestFulfillmentCreatedAtAsAUtcInstant() {
+        // MEPHISTO 2026-11-29: fulfilled 06:50-06:57 UTC, HotWax completed at 07:01; the last fulfillment is the one that
+        // made the order FULFILLED. Offsets compare as instants, in any order.
+        assertEquals("2026-11-29T06:57:00Z", ShopifyOrderFlags.lastFulfillmentAt([[createdAt: "2026-11-29T06:50:00Z"],
+                [createdAt: "2026-11-29T00:57:00-06:00"], [createdAt: "2026-11-29T06:51:30Z"]]))
+    }
+
+    @Test void noFulfillmentIsNull() {
+        assertEquals(null, ShopifyOrderFlags.lastFulfillmentAt([]))
+        assertEquals(null, ShopifyOrderFlags.lastFulfillmentAt(null), "fulfillments not read claim nothing")
+    }
+
+    @Test void aFulfillmentWhoseTimeIsUnknownMakesTheOrderClaimNothing() {
+        // One unreadable time could be the latest: null, never an older time that would end the buffer early.
+        assertEquals(null, ShopifyOrderFlags.lastFulfillmentAt([[createdAt: "2026-11-29T06:50:00Z"], [createdAt: null]]))
+        assertEquals(null, ShopifyOrderFlags.lastFulfillmentAt([[createdAt: "yesterday"]]))
+    }
+}

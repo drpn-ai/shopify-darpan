@@ -45,6 +45,8 @@ Closure<Map<String, Object>> normalizeShopifyOrderRecord = { Map<String, Object>
     String closedLines = ShopifyOrderFlags.closedLineIds(normalizedRecord.get(ShopifyOrderLinesNesting.LINE_ITEMS_FIELD))
     // DAR-BE-457: only when lines were read; a record without them stays as it was (the rule reads absent as null).
     if (closedLines != null) normalizedRecord.closedLineIds = closedLines
+    // DAR-BE-427: when Shopify made the order's last fulfillment, for the fulfillment sync buffer (null: none, or unknown).
+    normalizedRecord.lastFulfillmentAt = ShopifyOrderFlags.lastFulfillmentAt(normalizedRecord.fulfillments)
     // DAR-BE-251: units ordered, compared against HotWax itemQuantity (the sum of its item rows' quantities).
     if (normalizedRecord.subtotalLineItemsQuantity != null) normalizedRecord.itemQuantity = normalize(normalizedRecord.subtotalLineItemsQuantity)
     return normalizedRecord
