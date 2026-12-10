@@ -1,0 +1,189 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  DAR-BE-035. The Shopify catalogue as data: every variant of a shop, read with core's generic extract#DataDefinedSource
+  (no coded extract), for the catalog chain "every active Shopify SKU is in HotWax, and on to NetSuite".
+
+  Whole catalogue, no window (windowed N): a SKU missing from HotWax since August never falls in a day's window. Paged
+  productVariants queries, never a bulk operation, so the orders bulk read keeps the shop's bulk slot. Gorjana 2026-12-10
+  (ShopifyCatalogVariantsProbe): 5,322 variants in 27 calls, 14 s. Variants of DRAFT and ARCHIVED products are dropped
+  at the read and counted (notActiveProductCount). A variant with no SKU is kept; a run ignores blank keys (DAR-BE-447).
+
+  Sign-in: the stored token for a pasted one; a Darpan-app install's one-hour token is refreshed first by
+  get#ShopifyConnectionFields (connectionFieldsServiceName), as the coded extracts do. Its own expectedSourceConfigType, so it
+  never shadows SHOPIFY (orders) in the resolvers; the same ShopifyAuthConfig row and credential.
+-->
+<entity-facade-xml type="darpan-seed">
+    <darpan.datasource.DataSourceDefinition dataSourceDefinitionId="SHOPIFY_PRODUCT_VARIANTS_GQL_V1"
+            definitionName="Shopify product variants, whole catalogue" protocol="GRAPHQL" definitionVersion="1" statusId="ACTIVE"
+            description="Every variant of a Shopify shop with its SKU, product status, gift-card and shipping flags; variants of draft and archived products dropped and counted (DAR-BE-035).">
+        <definitionJson><![CDATA[{
+ "connection": {
+  "urlTemplate": "{shopApiUrl}/admin/api/{apiVersion}/graphql.json",
+  "auth": {
+   "kinds": {
+    "ACCESS_TOKEN": {
+     "method": "HEADER",
+     "header": "X-Shopify-Access-Token",
+     "tokenFields": [
+      "accessToken"
+     ]
+    }
+   }
+  },
+  "timeoutSeconds": 120
+ },
+ "limits": {
+  "maxCostPerCall": 1000,
+  "maxInFlight": 2,
+  "errorCodeAt": "errors[*].extensions.code",
+  "throttledCodes": [
+   "THROTTLED"
+  ],
+  "maxThrottleWaitSeconds": 300,
+  "costRefusedCodes": [
+   "MAX_COST_EXCEEDED"
+  ],
+  "retryStatuses": [
+   429,
+   502,
+   503,
+   504
+  ],
+  "maxAttempts": 3,
+  "retryBackoffMillis": 2000,
+  "costBucket": {
+   "at": "extensions.cost.throttleStatus",
+   "available": "currentlyAvailable",
+   "maximum": "maximumAvailable",
+   "restoreRate": "restoreRate"
+  },
+  "maxRecordsInMemory": 1000000
+ },
+ "metadata": {
+  "windowIgnored": true
+ },
+ "steps": [
+  {
+   "id": "variants",
+   "kind": "query",
+   "document": "query ShopifyProductVariants($first: Int, $after: String) {\n  productVariants(first: $first, after: $after) {\n    edges { node { legacyResourceId sku title\n      product { legacyResourceId status isGiftCard productType title }\n      inventoryItem { legacyResourceId requiresShipping } } }\n    pageInfo { hasNextPage endCursor }\n  }\n}",
+   "connectionAt": "productVariants",
+   "recordsAt": "edges[*].node",
+   "hasNextAt": "pageInfo.hasNextPage",
+   "cursorAt": "pageInfo.endCursor",
+   "bind": {
+    "all": {
+     "variables": {}
+    }
+   },
+   "paging": {
+    "firstVariable": "first",
+    "afterVariable": "after",
+    "pageSize": 200,
+    "maxPages": 2000
+   },
+   "reservation": 650
+  },
+  {
+   "id": "variantsRead",
+   "kind": "count",
+   "name": "variantsRead"
+  },
+  {
+   "id": "flatten",
+   "kind": "derive",
+   "rules": [
+    {"set": "variantId", "value": {"fn": "text", "args": [{"copy": "legacyResourceId"}]}},
+    {"set": "sku", "value": {"fn": "text", "args": [{"copy": "sku"}]}},
+    {"set": "variantTitle", "value": {"copy": "title"}},
+    {"set": "productId", "value": {"fn": "text", "args": [{"copy": "product.legacyResourceId"}]}},
+    {"set": "productStatus", "value": {"copy": "product.status"}},
+    {"set": "productTitle", "value": {"copy": "product.title"}},
+    {"set": "productType", "value": {"fn": "text", "args": [{"copy": "product.productType"}]}},
+    {"set": "isGiftCard", "value": {"copy": "product.isGiftCard"}},
+    {"set": "inventoryItemId", "value": {"fn": "text", "args": [{"copy": "inventoryItem.legacyResourceId"}]}},
+    {"set": "requiresShipping", "value": {"copy": "inventoryItem.requiresShipping"}}
+   ]
+  },
+  {
+   "id": "onlyActive",
+   "kind": "drop",
+   "name": "notActiveProductCount",
+   "when": [
+    {
+     "field": "productStatus",
+     "op": "NOT_IN",
+     "values": [
+      "ACTIVE"
+     ]
+    }
+   ]
+  }
+ ],
+ "record": {
+  "fields": [
+   "variantId",
+   "sku",
+   "variantTitle",
+   "productId",
+   "productStatus",
+   "productTitle",
+   "productType",
+   "isGiftCard",
+   "inventoryItemId",
+   "requiresShipping"
+  ]
+ }
+}]]></definitionJson>
+    </darpan.datasource.DataSourceDefinition>
+
+    <moqui.basic.Enumeration enumId="SHOPIFY_PRODUCT_VARIANTS" enumTypeId="DarpanSystemSource" enumCode="SHOPIFY_PRODUCT_VARIANTS"
+            description="Shopify product variants" sequenceNum="18" parentEnumId="SHOPIFY"/>
+
+    <darpan.reconciliation.SourceSystemConnector
+            systemEnumId="SHOPIFY_PRODUCT_VARIANTS"
+            extractServiceName="reconciliation.DataDefinedExtractionServices.extract#DataDefinedSource"
+            dataSourceDefinitionId="SHOPIFY_PRODUCT_VARIANTS_GQL_V1"
+            connectionFieldsServiceName="reconciliation.ShopifyDataDefinedServices.get#ShopifyConnectionFields"
+            dateFromParameterName="windowStart"
+            dateToParameterName="windowEnd"
+            expectedSourceConfigType="SHOPIFY_AUTH_PRODUCT_VARIANTS"
+            configParameterName="shopifyAuthConfigId"
+            configEntityName="darpan.shopify.ShopifyAuthConfig"
+            remoteId="SHOPIFY_REMOTE"
+            endpointLabel="Product variants"
+            systemAliases="SHOPIFY_PRODUCT_VARIANTS"
+            preserveWindowInstants="N"
+            windowed="N"
+            filterParameterName="sourceFilters"
+            excludedRecordsSidecar="Y"
+            keepLinesJson="[]"
+            evidenceFieldsJson='{"system":"Shopify","state":"productStatus","facts":["sku","productTitle","variantTitle","variantId"]}'
+            healthCheckServiceName="facade.ShopifyFacadeServices.probe#ShopifyAuthConnection"
+            enabled="Y"/>
+
+    <darpan.reconciliation.SourceSystemConnectorField systemEnumId="SHOPIFY_PRODUCT_VARIANTS" fieldPath="$.records[*].sku"
+            label="SKU" fieldType="string" isPrimaryIdCandidate="Y" sequenceNum="1"
+            description="The variant's SKU: the key the catalog chain pairs on (HotWax internalName, NetSuite itemid)."/>
+    <darpan.reconciliation.SourceSystemConnectorField systemEnumId="SHOPIFY_PRODUCT_VARIANTS" fieldPath="$.records[*].variantId"
+            label="Variant ID" fieldType="string" isPrimaryIdCandidate="Y" sequenceNum="2"
+            description="Shopify's variant id (legacyResourceId)."/>
+    <darpan.reconciliation.SourceSystemConnectorField systemEnumId="SHOPIFY_PRODUCT_VARIANTS" fieldPath="$.records[*].productId"
+            label="Product ID" fieldType="string" isPrimaryIdCandidate="N" sequenceNum="3"
+            description="Shopify's product id (legacyResourceId) the variant belongs to."/>
+    <darpan.reconciliation.SourceSystemConnectorField systemEnumId="SHOPIFY_PRODUCT_VARIANTS" fieldPath="$.records[*].productTitle"
+            label="Product" fieldType="string" isPrimaryIdCandidate="N" sequenceNum="4"/>
+    <darpan.reconciliation.SourceSystemConnectorField systemEnumId="SHOPIFY_PRODUCT_VARIANTS" fieldPath="$.records[*].variantTitle"
+            label="Variant" fieldType="string" isPrimaryIdCandidate="N" sequenceNum="5"/>
+    <darpan.reconciliation.SourceSystemConnectorField systemEnumId="SHOPIFY_PRODUCT_VARIANTS" fieldPath="$.records[*].productType"
+            label="Product type" fieldType="string" isPrimaryIdCandidate="N" sequenceNum="6"/>
+    <darpan.reconciliation.SourceSystemConnectorField systemEnumId="SHOPIFY_PRODUCT_VARIANTS" fieldPath="$.records[*].productStatus"
+            label="Product status" fieldType="string" isPrimaryIdCandidate="N" sequenceNum="7"
+            description="ACTIVE only: the read drops variants of draft and archived products."/>
+    <darpan.reconciliation.SourceSystemConnectorField systemEnumId="SHOPIFY_PRODUCT_VARIANTS" fieldPath="$.records[*].isGiftCard"
+            label="Gift card" fieldType="boolean" isPrimaryIdCandidate="N" sequenceNum="8"/>
+    <darpan.reconciliation.SourceSystemConnectorField systemEnumId="SHOPIFY_PRODUCT_VARIANTS" fieldPath="$.records[*].requiresShipping"
+            label="Requires shipping" fieldType="boolean" isPrimaryIdCandidate="N" sequenceNum="9"/>
+    <darpan.reconciliation.SourceSystemConnectorField systemEnumId="SHOPIFY_PRODUCT_VARIANTS" fieldPath="$.records[*].inventoryItemId"
+            label="Inventory item ID" fieldType="string" isPrimaryIdCandidate="N" sequenceNum="10"/>
+</entity-facade-xml>

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  DAR-BE-035. What a data-defined Shopify read (core's extract#DataDefinedSource) needs from this component: the access token
+  to sign with. A pasted token is sent as stored; a Darpan-app install's one-hour token is refreshed first, under the config's
+  row lock (ShopifyTokenSupport), exactly as the coded extracts do. Named on the endpoint row (connectionFieldsServiceName).
+-->
+<services xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+        xsi:noNamespaceSchemaLocation="http://moqui.org/xsd/service-definition-3.xsd">
+
+    <service verb="get" noun="ShopifyConnectionFields" allow-remote="false" authenticate="true">
+        <description>The fields a data-defined read signs with: a current access token. Called by the read only after it checked
+            the config is the tenant's own or shared with it, and that the endpoint is enabled for it.</description>
+        <in-parameters>
+            <parameter name="configId" required="true"><description>The ShopifyAuthConfig the read uses.</description></parameter>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="fields" type="Map"><description>{accessToken}: the token to send now.</description></parameter>
+        </out-parameters>
+        <actions>
+            <set field="accessToken" from="shopify.facade.settings.ShopifyTokenSupport.currentAccessToken(ec, configId)"/>
+            <if condition="!accessToken">
+                <return error="true" message="Shopify connection ${configId} has no access token to sign with."/>
+            </if>
+            <set field="fields" from="[accessToken: accessToken]"/>
+        </actions>
+    </service>
+</services>
